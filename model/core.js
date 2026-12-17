@@ -3,6 +3,7 @@ import { conversationScopeOfKey } from '../utils/conversationKey.js'
 import { clearScopeHistory } from '../utils/conversationMigration.js'
 import { PROMPT_FIELDS, KEY_FIELDS, providerLabel, connectionVersion } from '../utils/providerProfiles.js'
 import { createAttemptHistory, runProviderFallback, isContextOverflowError, trimForOverflow } from '../utils/providerFallback.js'
+import { classifyError, cooldownKeyOf, markKeyFailure, noteKeySuccess, retryAfterSecondsOf, selectStickyKey } from '../utils/providerHealth.js'
 import {
   Config
 } from '../utils/config.js'
@@ -595,9 +596,8 @@ class Core {
     const useCast = userData.cast || {}
     if (use === 'claude') { // 使用接口 ##############################
       // slack已经不可用，移除
-      let keys = Config.claudeApiKey?.split(/[,;]/).map(key => key.trim()).filter(key => key)
-      let choiceIndex = Math.floor(Math.random() * keys.length)
-      let key = keys[choiceIndex]
+      const keyScope = cooldownKeyOf(Config)
+      const key = selectStickyKey(Config.claudeApiKey, opt.conversationKey, keyScope)
       logger.info(`使用API Key：${maskSecret(key)}`)
       {
         let errorMessage = ''
@@ -675,15 +675,24 @@ class Core {
         option.system = await withContextInjection(opt.prepared, Config, option.system, conversation)
         // 缓存存基础 system（含上下文注入文本）；提示按本次尝试单独追加（prepared 跨主备复用）
         option.system = appendGroupAutoReplyPrompt(resolveTurnSystem(opt.prepared, option.system, quoted.failed > 0), opt)
-        return await client.sendMessage(promptForClaude, option)
+        try {
+          const result = await client.sendMessage(promptForClaude, option)
+          noteKeySuccess(keyScope, key)
+          return result
+        } catch (err) {
+          markKeyFailure(keyScope, key, classifyError(err), retryAfterSecondsOf(err))
+          throw err
+        }
       }
     } else if (use === 'gemini') { // 使用接口 ##############################
       const __gp = { t0: Date.now() }
+      const keyScope = cooldownKeyOf(Config)
+      const geminiKey = selectStickyKey(Config.geminiKey, opt.conversationKey, keyScope)
       let client = new CustomGoogleGeminiClient({
         config: Config, fetch: opt.request, onToolStart: opt.onToolStart, ...opt.history,
         e,
         userId: e.sender.user_id,
-        key: Config.getGeminiKey,
+        key: geminiKey,
         model: Config.geminiModel,
         baseUrl: Config.geminiBaseUrl,
         providerName: opt.providerName,
@@ -766,7 +775,14 @@ class Core {
       option.system = await withContextInjection(opt.prepared, Config, option.system, conversation)
       __gp.inject = Date.now()
       option.system = appendGroupAutoReplyPrompt(resolveTurnSystem(opt.prepared, option.system, quotedFailed), opt)
-      const __gr = await client.sendMessage(prompt, option)
+      let __gr
+      try {
+        __gr = await client.sendMessage(prompt, option)
+        noteKeySuccess(keyScope, geminiKey)
+      } catch (err) {
+        markKeyFailure(keyScope, geminiKey, classifyError(err), retryAfterSecondsOf(err))
+        throw err
+      }
       __gp.api = Date.now()
       if (Config.debug) logger.mark(`[PERF-G] 引用图=${__gp.quoted - __gp.t0}ms 工具=${(__gp.tools || __gp.quoted) - __gp.quoted}ms 群上下文=${__gp.group - (__gp.tools || __gp.quoted)}ms 拼装=${__gp.inject - __gp.group}ms API=${__gp.api - __gp.inject}ms`)
       return __gr
