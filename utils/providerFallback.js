@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { estimateMessageTokens } from './tokenBudget.js'
+import {
+  classifyError, cooldownKeyOf, isCooling, isContextOverflowError,
+  markFailure, noteSuccess, retryAfterSecondsOf
+} from './providerHealth.js'
+
+export { CONTEXT_OVERFLOW_KEYWORDS, isContextOverflowError } from './providerHealth.js'
 
 /** 每次尝试独占历史缓冲，失败尝试不会污染已完成会话。 */
 export function createAttemptHistory(type, messages = []) {
@@ -21,46 +27,68 @@ export function createAttemptHistory(type, messages = []) {
   }
 }
 
-/**
- * 「疑似上下文超限」的关键字表。
- *
- * 各家措辞互不相同，还会在句式里塞自己的上限数字，只能做小写子串匹配。
- * 新增一家只改这张表——业务代码里不许再另写 `includes('context_length_exceeded')`。
- */
-export const CONTEXT_OVERFLOW_KEYWORDS = [
-  'context_length_exceeded',
-  'context length exceeded',
-  'maximum context length',
-  'exceeds the maximum number of tokens',
-  'prompt is too long',
-  'exceed context limit'
-]
-
-/** 是否疑似上下文超限（决定「不参与回退重试」与「先裁后清」两条策略） */
-export function isContextOverflowError(error) {
-  const message = String(error?.message ?? '').toLowerCase()
-  return Boolean(message) && CONTEXT_OVERFLOW_KEYWORDS.some(keyword => message.includes(keyword))
+function nextEligible(planned, from) {
+  for (let j = from; j < planned.length; j += 1) {
+    if (!isCooling(cooldownKeyOf(planned[j]))) return j
+  }
+  return -1
 }
 
 export async function runProviderFallback(main, backup, execute, { enabled = true, onRetry = () => {} } = {}) {
   const state = { irreversible: false, requested: false }
-  const attempts = enabled ? [main, main, ...(backup ? [backup] : [])] : [main]
-  for (let i = 0; i < attempts.length; i++) {
+  const planned = enabled ? [main, main, ...(backup ? [backup] : [])] : [main]
+  let lastErr
+  let i = 0
+  while (i < planned.length) {
+    const row = planned[i]
+    const key = cooldownKeyOf(row)
+    if (isCooling(key)) {
+      const next = nextEligible(planned, i + 1)
+      if (next >= 0) {
+        onRetry(planned[next], next)
+        i = next
+        continue
+      }
+      // 所有候选都在冷却：本轮还没发过请求时至少试最后一个候选一次，不能直接断流
+      if (lastErr) throw lastErr
+      const last = planned.length - 1
+      if (i !== last) {
+        onRetry(planned[last], last)
+        i = last
+        continue
+      }
+    }
     state.requested = false
     try {
-      const result = await execute(attempts[i], state)
-      if (result?.refused) return result
+      const result = await execute(row, state)
+      if (result?.refused) {
+        noteSuccess(key)
+        return result
+      }
       if (!result?.text?.trim() && !result?.noMsg && !state.irreversible) {
         throw new Error('模型未返回有效回复')
       }
+      noteSuccess(key)
       return result
     } catch (err) {
+      lastErr = err
       // 超限不可回退：换一条同协议通道不会让 payload 变小，重试一次就是再烧一次满额请求
       if (isContextOverflowError(err)) throw err
-      if (state.irreversible || !state.requested || err.noRetry || err.name === 'AbortError' && err.userCancelled || i === attempts.length - 1) throw err
-      onRetry(attempts[i + 1], i + 1)
+      if (state.irreversible || !state.requested || err.noRetry || (err.name === 'AbortError' && err.userCancelled)) throw err
+      const kind = classifyError(err)
+      // 鉴权 / 请求格式错误重试也不会变，直接抛给上层（不再原样打 3 次）
+      if (kind === 'auth' || kind === 'bad_request') throw err
+      if (kind === 'rate_limit' || kind === 'server' || kind === 'network') {
+        markFailure(key, kind, retryAfterSecondsOf(err))
+      }
+      // 冷却中的候选（含刚失败的主候选）跳过，直接换下一个；全都不可用则抛出本次错误
+      const next = nextEligible(planned, i + 1)
+      if (next < 0) throw err
+      onRetry(planned[next], next)
+      i = next
     }
   }
+  throw lastErr
 }
 
 /** 裁剪时保留的比例：一次裁到 70%，下次裁之前能稳定几十轮 */
