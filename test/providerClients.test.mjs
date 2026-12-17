@@ -359,6 +359,82 @@ test('Gemini 工具轮独白重归类为 thinking，不作为工具轮回复外�
   assert.deepEqual(replies, [])
 })
 
+test('Claude 历史在上一轮最后一条消息打缓存断点，不挂在本次消息上，也不污染落库历史', async () => {
+  const history = createAttemptHistory('claude')
+  const bodies = []
+  const client = new ClaudeAPIClient({
+    key: 'fixture-key', model: 'fixture-model', config: Config, ...history,
+    fetch: async (url, options) => {
+      bodies.push(JSON.parse(options.body))
+      return Response.json({ role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: `回答${bodies.length}` }] })
+    }
+  })
+
+  let parentMessageId
+  for (let turn = 1; turn <= 3; turn++) {
+    const result = await client.sendMessage(`第${turn}问`, {
+      ...(parentMessageId ? { parentMessageId } : {}),
+      system: '稳定系统'
+    })
+    parentMessageId = result.id
+    const body = bodies[turn - 1]
+    assert.equal(body.messages.at(-1).role, 'user')
+    assert.equal(JSON.stringify(body.messages.at(-1)).includes('cache_control'), false, `第${turn}轮本轮消息不得挂断点`)
+    assert.ok(JSON.stringify(body).split('"cache_control"').length - 1 <= 4, '断点总数不得超过 Anthropic 上限 4')
+    const messageBreakpoints = JSON.stringify(body.messages).split('"cache_control"').length - 1
+    if (turn === 1) {
+      assert.equal(body.messages.length, 1)
+      assert.equal(messageBreakpoints, 0, '只有一条本轮消息时不得乱挂断点')
+    } else {
+      assert.equal(messageBreakpoints, 1, `第${turn}轮应只在历史尾部挂 1 个断点`)
+      const previous = body.messages.at(-2)
+      assert.equal(previous.role, 'assistant')
+      assert.deepEqual(previous.content.at(-1), { type: 'text', text: `回答${turn - 1}`, cache_control: { type: 'ephemeral' } })
+      for (const message of body.messages.slice(0, -2)) {
+        assert.equal(JSON.stringify(message).includes('cache_control'), false)
+      }
+    }
+  }
+  const storedAssistant = await history.getMessageById(parentMessageId)
+  assert.equal(storedAssistant.content.some(block => block.cache_control), false, '落库助手消息不得带 cache_control')
+  const storedUser = await history.getMessageById(storedAssistant.parentMessageId)
+  assert.equal(storedUser.content.some(block => block.cache_control), false, '落库用户消息不得带 cache_control')
+})
+
+test('Claude 历史尾部只有 tool_use / tool_result 时不挂断点，不破坏工具配对', async () => {
+  const history = createAttemptHistory('claude')
+  let body
+  const client = new ClaudeAPIClient({
+    key: 'fixture-key', model: 'fixture-model', config: Config, ...history,
+    fetch: async (url, options) => {
+      body = JSON.parse(options.body)
+      return Response.json({ role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '完成' }] })
+    }
+  })
+  const toolResult = [
+    { role: 'user', content: [{ type: 'text', text: '查一下' }] },
+    { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_1', name: 'lookup', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: '结果' }] }
+  ]
+  await client._createMessage(toolResult, {}, 'AUTO')
+  assert.deepEqual(body.messages, toolResult, '没有可挂的 text 块时应跳过，tool_use / tool_result 结构不得被改写')
+  assert.equal(JSON.stringify(body.messages).includes('cache_control'), false)
+
+  const withText = [
+    { role: 'user', content: '查一下' },
+    { role: 'assistant', content: [{ type: 'text', text: '我先查一下' }, { type: 'tool_use', id: 'tu_1', name: 'lookup', input: {} }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: '结果' }] }
+  ]
+  await client._createMessage(withText, {}, 'AUTO')
+  assert.deepEqual(body.messages[1].content, [
+    { type: 'text', text: '我先查一下', cache_control: { type: 'ephemeral' } },
+    { type: 'tool_use', id: 'tu_1', name: 'lookup', input: {} }
+  ])
+  assert.equal(withText[0].content, '查一下', '请求副本不得把调用方的字符串 content 改写成数组')
+  assert.equal(withText[1].content[0].cache_control, undefined, '不得原地修改调用方 content 数组')
+  assert.equal(withText[1].content[1].cache_control, undefined)
+})
+
 test('Claude 工具轮文本立即单独外发，思考跨轮并入 thinking_text', async () => {
   const history = createAttemptHistory('claude')
   const replies = []

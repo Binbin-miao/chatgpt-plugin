@@ -1,6 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { runProviderFallback, createAttemptHistory, trimConversation, trimForOverflow, isContextOverflowError } from '../utils/providerFallback.js'
+import {
+  classifyError, cooldownKeyOf, isCooling, markFailure, noteSuccess, providerHealthSize, resetProviderHealth,
+  retryAfterSecondsOf, chooseSticky, selectStickyKey, splitProviderKeys, markKeyFailure, noteKeySuccess
+} from '../utils/providerHealth.js'
+import { ChatGPTAPI } from '../utils/openai/chatgpt-api.js'
 
 const main = { id: 'main' }, backup = { id: 'backup' }
 test('主失败重试一次再备用，下一轮重新优先主；独立任务只调用一次', async () => {
@@ -85,12 +90,14 @@ test('0 表示不按条数裁，交给 token 预算', () => {
 })
 
 test('token 预算分支：超预算也一次裁到 70%，不会连轮丢一条', () => {
-  const longPairs = n => Array.from({ length: n }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'x'.repeat(4000) }))
+  // CJK 重消息：每条 1000 中文字 ≈ 1204 token，40 条 ≈ 4.8 万 token，×1.2 超过预算线
+  const longPairs = n => Array.from({ length: n }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: '中'.repeat(1000) }))
   const cfg = { chatgptBlockCount: 0, maxModelTokens: 128000, apiMaxToken: 65536 }
   const out = trimConversation(longPairs(40), cfg)
   const chars = out.reduce((n, m) => n + m.content.length, 0)
-  // budget = 128000 - 65536 = 62464，字符上限 = budget * 2 = 124928，裁到 70% ≈ 87449
-  assert.ok(chars <= 87449, `应收敛到 70% 预算以内，实际 ${chars}`)
+  // budget = 128000 - 65536 = 62464；预留 turnContext 10% + 512 后 tokenCap = 55705；
+  // 目标线 = tokenCap × 0.7 = 38993.5 token；按 CJK 1.2 token/字反推约 27079 字。
+  assert.ok(chars <= 27079, `应收敛到 70% 预算以内，实际 ${chars}`)
   assert.ok(out.length < 40)
   assert.equal(out.length % 2, 0)
 
@@ -195,9 +202,227 @@ test('trimForOverflow：100 条短消息确实能裁动，且结果比原来短'
 })
 
 test('trimForOverflow 的窗口口径按「本次实际尝试的通道行」算，不许按全局 128k', () => {
-  // 60 条 × 2500 字符 = 15 万字符：128k 窗口下要裁，200k 窗口下不该动
-  const messages = Array.from({ length: 60 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'x'.repeat(2500) }))
-  assert.ok(trimForOverflow(messages, { chatgptBlockCount: 0 }, { type: 'api' }), 'api 行 128k 窗口，15 万字符超预算')
+  // 60 条 × 750 中文字 ≈ 54,240 token：×1.2 超 api 预算线（约 55.7k），但在 claude 的 200k 窗口内
+  const messages = Array.from({ length: 60 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: '中'.repeat(750) }))
+  assert.ok(trimForOverflow(messages, { chatgptBlockCount: 0 }, { type: 'api' }), 'api 行 128k 窗口，5.4 万 token 超预算')
   assert.equal(trimForOverflow(messages, { chatgptBlockCount: 0 }, { type: 'claude' }), null,
     'claude 行没有 maxModelTokens，必须按 200k 算，不许被当成 128k 裁掉一半')
+})
+
+test('统一 token 口径：CJK 重历史裁剪后进入 _buildMessages 不再二次丢消息', async () => {
+  const history = Array.from({ length: 200 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    content: '中'.repeat(200)
+  }))
+  const config = { chatgptBlockCount: 0, maxModelTokens: 128000, apiMaxToken: 65536 }
+  const trimmed = trimConversation(history, config)
+  assert.ok(trimmed.length >= history.length * 0.3, `保留历史不应少于 30%，实际 ${trimmed.length}/${history.length}`)
+  assert.equal(trimmed.length % 2, 0)
+
+  const attempt = createAttemptHistory('api', trimmed)
+  const api = new ChatGPTAPI({
+    apiKey: 'fixture-key',
+    apiBaseUrl: 'https://fixture.example/v1',
+    completionParams: { model: 'gpt-4o-mini' },
+    systemMessage: '系'.repeat(2000),
+    maxModelTokens: 128000,
+    maxResponseTokens: 65536,
+    ...attempt
+  })
+  const currentMessages = [{
+    id: 'current-turn',
+    role: 'user',
+    text: '新问题',
+    originalContent: '新问题',
+    parentMessageId: attempt.parentMessageId
+  }]
+  const { trimInfo } = await api._buildMessages(currentMessages, {
+    turnContext: '群'.repeat(1000)
+  }, {})
+  assert.equal(trimInfo.trimmed, false, `裁剪后的历史不得在组包阶段再被丢：${JSON.stringify(trimInfo)}`)
+  assert.equal(trimInfo.droppedHistoryMessages, 0)
+})
+
+test('classifyError：状态码优先、超限先于 400、报文兜底', () => {
+  assert.equal(classifyError(Object.assign(new Error('context_length_exceeded'), { statusCode: 400 })), 'overflow')
+  assert.equal(classifyError(Object.assign(new Error('x'), { statusCode: 429 })), 'rate_limit')
+  assert.equal(classifyError(Object.assign(new Error('x'), { status: 401 })), 'auth')
+  assert.equal(classifyError(Object.assign(new Error('x'), { response: { status: 403 } })), 'auth')
+  for (const status of [400, 404, 422]) {
+    assert.equal(classifyError(Object.assign(new Error('x'), { statusCode: status })), 'bad_request', `status=${status}`)
+  }
+  assert.equal(classifyError(Object.assign(new Error('x'), { statusCode: 503 })), 'server')
+  assert.equal(classifyError(new Error('Gemini API 错误 (429), 错误信息: quota')), 'rate_limit')
+  assert.equal(classifyError(new Error('OpenAI error 502: bad gateway')), 'server')
+  assert.equal(classifyError(new Error('socket hang up')), 'network')
+  assert.equal(classifyError(Object.assign(new Error('boom'), { code: 'ECONNRESET' })), 'network')
+  assert.equal(classifyError(Object.assign(new Error('cancel'), { name: 'AbortError', userCancelled: true })), 'aborted')
+  assert.equal(classifyError(new Error('额度不足')), 'unknown')
+})
+
+test('401 / 403 / 400 / 422 不再原样重试：只打一次直接抛', async () => {
+  for (const status of [400, 401, 403, 404, 422]) {
+    resetProviderHealth()
+    const calls = []
+    await assert.rejects(runProviderFallback({ id: `main-${status}` }, { id: 'backup' }, async (row, state) => {
+      calls.push(row.id)
+      state.requested = true
+      throw Object.assign(new Error(`HTTP ${status}`), { statusCode: status })
+    }), new RegExp(String(status)))
+    assert.deepEqual(calls, [`main-${status}`], `status=${status} 只许请求一次`)
+  }
+  resetProviderHealth()
+  let calls = 0
+  await assert.rejects(runProviderFallback({ id: 'main-msg' }, { id: 'backup' }, async (row, state) => {
+    calls++
+    state.requested = true
+    throw new Error('OpenAI error 401: invalid api key')
+  }), /401/)
+  assert.equal(calls, 1, '报文体里的 401 也不许重试')
+  resetProviderHealth()
+})
+
+test('带 400 状态码的超限仍按超限处理：直接抛且不回退', async () => {
+  resetProviderHealth()
+  const calls = []
+  await assert.rejects(runProviderFallback({ id: 'main' }, { id: 'backup' }, async (row, state) => {
+    calls.push(row.id)
+    state.requested = true
+    throw Object.assign(new Error('context_length_exceeded'), { statusCode: 400 })
+  }), /context_length_exceeded/)
+  assert.deepEqual(calls, ['main'])
+  resetProviderHealth()
+})
+
+test('429 触发冷却：不再重复打主候选，冷却期内直接走备用；到期恢复', async () => {
+  resetProviderHealth()
+  const mainRow = { id: 'main-429', type: 'api', openAiBaseUrl: 'https://a.example/v1' }
+  const backupRow = { id: 'backup-429', type: 'api', openAiBaseUrl: 'https://b.example/v1' }
+  const calls = []
+  const execute = async (row, state) => {
+    calls.push(row.id)
+    state.requested = true
+    if (row === mainRow) {
+      throw Object.assign(new Error('429 Too Many Requests'), {
+        statusCode: 429,
+        response: { headers: { get: name => name.toLowerCase() === 'retry-after' ? '120' : null } }
+      })
+    }
+    return { text: '备用成功' }
+  }
+  assert.equal((await runProviderFallback(mainRow, backupRow, execute)).text, '备用成功')
+  assert.deepEqual(calls, ['main-429', 'backup-429'], '主候选 429 后应跳过冷却中的第二次主尝试，直接打备用')
+
+  calls.length = 0
+  assert.equal((await runProviderFallback(mainRow, backupRow, execute)).text, '备用成功')
+  assert.deepEqual(calls, ['backup-429'], '冷却期内再次调用应跳过主候选')
+
+  const key = cooldownKeyOf(mainRow)
+  assert.equal(key, 'api:main-429:https://a.example/v1')
+  const now = Date.now()
+  assert.equal(isCooling(key, now + 60_000), true)
+  assert.equal(isCooling(key, now + 121_000), false, '冷却到期后应恢复')
+  resetProviderHealth()
+})
+
+test('5xx / 网络冷却退避递增（30s→…→上限 5 分钟），成功清零并换到备用', async () => {
+  resetProviderHealth()
+  const key = 'api:main-5xx:https://a.example/v1'
+  const t0 = 1_000_000
+  assert.equal(markFailure(key, 'server', 0, t0) - t0, 30_000)
+  assert.equal(markFailure(key, 'server', 0, t0 + 1_000) - (t0 + 1_000), 60_000)
+  assert.equal(markFailure(key, 'server', 0, t0 + 2_000) - (t0 + 2_000), 120_000)
+  assert.equal(markFailure(key, 'server', 0, t0 + 3_000) - (t0 + 3_000), 240_000)
+  assert.equal(markFailure(key, 'server', 0, t0 + 4_000) - (t0 + 4_000), 300_000, '上限 5 分钟')
+  assert.equal(isCooling(key, t0 + 5_000), true)
+  noteSuccess(key)
+  assert.equal(isCooling(key, t0 + 5_000), false, '成功必须清零')
+
+  resetProviderHealth()
+  const mainRow = { id: 'main-5xx', type: 'responses', responsesApiBaseUrl: 'https://c.example/v1' }
+  const backupRow = { id: 'backup-5xx', type: 'responses', responsesApiBaseUrl: 'https://d.example/v1' }
+  const calls = []
+  const res = await runProviderFallback(mainRow, backupRow, async (row, state) => {
+    calls.push(row.id)
+    state.requested = true
+    if (row === mainRow) throw Object.assign(new Error('500 Internal Server Error'), { statusCode: 500 })
+    return { text: '恢复' }
+  })
+  assert.equal(res.text, '恢复')
+  assert.deepEqual(calls, ['main-5xx', 'backup-5xx'])
+  assert.equal(isCooling(cooldownKeyOf(mainRow)), true)
+  assert.equal(isCooling(cooldownKeyOf(backupRow)), false)
+
+  resetProviderHealth()
+  const netRow = { id: 'main-net', type: 'claude', claudeApiBaseUrl: 'https://e.example/v1' }
+  let netCalls = 0
+  await assert.rejects(runProviderFallback(netRow, null, async (row, state) => {
+    netCalls++
+    state.requested = true
+    throw Object.assign(new Error('fetch failed'), { code: 'ECONNRESET' })
+  }), /fetch failed/)
+  assert.equal(netCalls, 1, '网络错误冷却后不再立即重打同一候选')
+  assert.equal(isCooling(cooldownKeyOf(netRow)), true)
+  resetProviderHealth()
+})
+
+test('冷却记录上限 512（淘汰最旧），Retry-After 生效且限幅', () => {
+  resetProviderHealth()
+  const t0 = 5_000_000
+  const rlKey = 'api:rl:https://a.example/v1'
+  assert.equal(markFailure(rlKey, 'rate_limit', 30, t0) - t0, 60_000, '低于 60 秒按 60 秒')
+  resetProviderHealth()
+  assert.equal(markFailure(rlKey, 'rate_limit', 120, t0) - t0, 120_000, '按 Retry-After')
+  resetProviderHealth()
+  assert.equal(markFailure(rlKey, 'rate_limit', 3600, t0) - t0, 600_000, '上限 10 分钟')
+  assert.equal(markFailure(rlKey, 'auth', 0, t0), 0, '其它类型不冷却')
+
+  resetProviderHealth()
+  for (let i = 0; i < 600; i++) markFailure(`api:k${i}:`, 'server', 0, t0)
+  assert.equal(providerHealthSize(), 512)
+  assert.equal(isCooling('api:k0:', t0 + 1), false, '最旧记录应被淘汰')
+  assert.equal(isCooling('api:k599:', t0 + 1), true)
+
+  const err = Object.assign(new Error('429'), { response: { headers: { get: name => name.toLowerCase() === 'retry-after' ? '90' : null } } })
+  assert.equal(retryAfterSecondsOf(err), 90)
+  assert.equal(retryAfterSecondsOf({ headers: { 'Retry-After': '45' } }), 45)
+  assert.equal(retryAfterSecondsOf(new Error('no header')), 0)
+  resetProviderHealth()
+})
+
+test('会话粘性选 key：同 scope 稳定、不同 scope 分散、候选变动不越界', () => {
+  const keys = ['key-a', 'key-b', 'key-c', 'key-d']
+  const scope = 'CHATGPT:CONVERSATION_V3:123456'
+  assert.equal(chooseSticky(keys, scope), chooseSticky(keys, scope))
+  assert.ok(keys.includes(chooseSticky(keys, scope)))
+  const picked = new Set(Array.from({ length: 60 }, (_, i) => chooseSticky(keys, `CHATGPT:CONVERSATION_V3:${1000 + i}`)))
+  assert.ok(picked.size >= 2, `不同 scope 应能分散到多个 key，实际只有 ${picked.size} 个`)
+  for (let n = 1; n <= keys.length; n++) {
+    const subset = keys.slice(0, n)
+    for (const s of [scope, 'other', undefined, '']) {
+      const value = chooseSticky(subset, s)
+      assert.ok(subset.includes(value), `n=${n} scope=${s} 选出了越界值 ${value}`)
+    }
+  }
+  assert.equal(chooseSticky([], scope), undefined)
+  assert.equal(chooseSticky(null, scope), undefined)
+})
+
+test('多 key 冷却换下一把，全部冷却退回粘性 key；成功恢复原 key', () => {
+  resetProviderHealth()
+  const raw = 'key-a, key-b，key-c; key-d'
+  const scope = 'CHATGPT:CONVERSATION_V3:777'
+  const prefix = 'claude:row-1:https://a.example'
+  assert.deepEqual(splitProviderKeys(raw), ['key-a', 'key-b', 'key-c', 'key-d'])
+  const preferred = selectStickyKey(raw, scope, prefix)
+  assert.ok(preferred)
+  assert.equal(selectStickyKey(raw, scope, prefix), preferred)
+  markKeyFailure(prefix, preferred, 'rate_limit', 60)
+  const rotated = selectStickyKey(raw, scope, prefix)
+  assert.notEqual(rotated, preferred, '粘住的 key 冷却后必须换下一把')
+  for (const key of splitProviderKeys(raw)) markKeyFailure(prefix, key, 'rate_limit', 60)
+  assert.equal(selectStickyKey(raw, scope, prefix), preferred, '全部冷却时仍退回粘性 key，至少发一次')
+  noteKeySuccess(prefix, preferred)
+  assert.equal(selectStickyKey(raw, scope, prefix), preferred)
+  resetProviderHealth()
 })

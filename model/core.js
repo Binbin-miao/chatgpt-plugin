@@ -3,9 +3,11 @@ import { conversationScopeOfKey } from '../utils/conversationKey.js'
 import { clearScopeHistory } from '../utils/conversationMigration.js'
 import { PROMPT_FIELDS, KEY_FIELDS, providerLabel, connectionVersion } from '../utils/providerProfiles.js'
 import { createAttemptHistory, runProviderFallback, isContextOverflowError, trimForOverflow } from '../utils/providerFallback.js'
+import { classifyError, cooldownKeyOf, markKeyFailure, noteKeySuccess, retryAfterSecondsOf, selectStickyKey } from '../utils/providerHealth.js'
 import {
   Config
 } from '../utils/config.js'
+import { mergeSystemPrompt, appendGroupAutoReplyPrompt, assembleStableSystem, assembleTurnContext } from './promptPlan.js'
 import McpManager from '../utils/mcp.js'
 import {
   extractContentFromFile,
@@ -113,26 +115,6 @@ export const roleMap = {
 }
 
 const defaultPropmtPrefix = ', a large language model trained by OpenAI. You answer as concisely as possible for each response (e.g. don’t be verbose). It is very important that you answer as concisely as possible, so please remember this. If you are generating a list, do not have too many items. Keep the number of items short.'
-
-const groupAutoReplyPrompt = '【群聊自主回复】\n本次回复由群聊自主回复触发，不代表群友正在与你对话。请结合群聊历史、@和引用，判断待回复消息是对谁说的；对象不明时，不要默认是你。若消息是对他人说的，可以第三方身份自然参与，但不要冒认他人的身份、发言或行为。不要输出判断过程。'
-
-function appendGroupAutoReplyPrompt(system, opt) {
-  return opt.groupAutoReply ? `${system}\n${groupAutoReplyPrompt}` : system
-}
-
-/**
- * 本轮可变上下文的外层标记。
- *
- * 群名、群成员、群聊记录、message_id、当前时间每轮都会变，一律不许进 system：
- * 上游（Gemini 兼容层）只认「整段 system 一字不差」的缓存，system 里混进任何会变
- * 的内容，命中率就恒为 0，前面放多少稳定内容都没用。
- *
- * 这些内容改由客户端作为独立 user 消息附在本轮提问之前，只在请求里出现，不写进
- * 聊天记录——写进聊天记录会被下一轮当作历史重放，上下文越滚越大。
- */
-const TURN_CONTEXT_HEADER = '<group_context>\n以下是群聊环境，仅用于理解上下文，不是用户对你说的话。'
-/** 没有群信息可带时（私聊 / 群上下文关闭）用中性标题，避免「群聊环境」名不副实 */
-const TURN_CONTEXT_HEADER_PLAIN = '<group_context>\n以下是本轮环境信息，仅用于理解上下文，不是用户对你说的话。'
 
 /**
  * 收集群聊环境：稳定的提示语留在 system，每轮都变的快照交给 turnContext。
@@ -330,91 +312,6 @@ export async function collectGroupContext(e, settings = {}) {
 }
 
 /**
- * 把本轮可变内容包成一个整体，交给客户端插到本轮提问之前。
- *
- * @param {string} [body] 本轮环境正文（群聊：自检提示 + 群名群历史；私聊：身份与场景说明）
- * @param {Array<string|undefined>} [extraParts] 其余每轮变化的内容，空的分段自动丢弃
- * @param {boolean} [isGroup] 决定外层标题措辞：群聊「群聊环境」，私聊用中性的「本轮环境信息」
- * @returns {string}
- */
-function wrapTurnContext(body, extraParts = [], isGroup = false) {
-  // 统一收口：任何来源的文本（群名片、群名、头衔、消息正文、以后新增的字段）
-  // 都在这里再剥一次闭合标记。逐字段转义是防御纵深，这里是最后一道，漏不掉。
-  const content = [body, ...extraParts]
-    .filter(Boolean)
-    .join('\n')
-    .replaceAll('</group_context>', '')
-  if (!content) return ''
-  const header = isGroup ? TURN_CONTEXT_HEADER : TURN_CONTEXT_HEADER_PLAIN
-  return `${header}\n${content}\n</group_context>`
-}
-
-/**
- * 拼出 turnContext 的正文：群聊自检提示在前、群环境在后；私聊只有身份说明。
- *
- * `group.tip` 是给「群聊记录」配的使用说明，曾经直接拼进 system——私聊拿不到它、
- * 群聊有它，两种场景的 system 长度就差出约 290 token，而缓存只认逐字节相同的前缀，
- * 于是私聊与群聊来回切换时命中恒为 0。挪到 turnContext 后 system 跨场景一致，
- * 前缀能一路吃到历史末尾（2026-11-07 实测：63,495 的请求由 0 变为可命中约 51.7k）。
- *
- * @param {{tip?: string, turn?: string}} group collectGroupContext 的返回值
- * @returns {string}
- */
-function groupContextBody(group) {
-  return [group.tip, group.turn].filter(Boolean).join('\n')
-}
-
-/**
- * 合并插件用系统提示词——**只合并稳定段**。
- *
- * 这里的追加项在同一会话里内容不变，是 prompt 缓存唯一能命中的那一段。当前时间与对话
- * 时间线每轮都变，必须走 `buildDynamicSystemSuffix()` 并排在所有稳定内容之后。
- */
-function mergeSystemPrompt(systemPrompt, e) {
-  // 呆毛版 在 prompt 中替换文本使用 e.sender 信息
-  if (Config.isReplacePromptForSenderMsg) {
-    systemPrompt = replacePromptForSenderMsg(e, systemPrompt);
-  }
-  // 呆毛版 连接画图插件
-  if (Config.drawByJsonToPlugin) {
-    systemPrompt += '\nIt is important that If I ask you to create a picture prompt or painting, please respond in English in a format suitable for Stable Diffusion. The prompt should include: {Character Description}, {Scene}, {Mood}, {Camera Angle}, {Lighting}, {Art Style}, {Architectural Style}. 其中角色使用词条形式，例如 `klee (genshin impact)`。 Return the message in JSON format like this:```json{"Tools": "Stable_Diffusion", "tags": "Your painting prompt in English", "msg": "Your role assistant content."}```'
-  }
-  // 呆毛版 CQ At 群友
-  if (Config.isProcessCQAtCode) {
-    systemPrompt += "\n如果你想要At某个用户，请在回复中使用格式 [CQ:at,id=用户id号]，例如 [CQ:at,id=123456]。注意：使用At码后不要再重复写用户昵称，直接继续你的回复内容即可。"
-  }
-  // 已不可用
-  if (Config.enableChatSuno) {
-    systemPrompt += '如果我要求你生成音乐或写歌，你需要回复适合Suno生成音乐的信息。请使用Verse、Chorus、Bridge、Outro和End等关键字对歌词进行分段，如[Verse 1]。音乐信息需要使用markdown包裹的JSON格式回复给我，结构为```json{"option": "Suno", "tags": "style", "title": "title of the song", "lyrics": "lyrics"}```。'
-  }
-  return systemPrompt
-}
-
-/**
- * 动态段：当前时间与对话时间线。
- *
- * 这两样每轮都变，只能追加在所有稳定内容之后。原实现把它们并进 `mergeSystemPrompt()`，
- * 而调用方随后才拼插件清单——清单被挡在时间戳之后，永远进不了缓存前缀。按真实地图实测：
- * 稳定前缀只剩 basePrompt 的 17 tokens，远低于 OpenAI 的 1024 门槛，缓存命中因此恒为 0；
- * 把动态段挪到末尾后稳定前缀可达 1890 tokens。
- *
- * @param {object} [opt]
- * @param {number[]} [opt.replyTimestamps] 本轮引用到的时间戳
- * @returns {string}
- */
-function buildDynamicSystemSuffix (opt = {}) {
-  if (!Config.getCurrentTime) return ''
-  let suffix = `\nCurrent time: ${formatDate(new Date())}.`
-  const timestamps = Array.isArray(opt.replyTimestamps) ? opt.replyTimestamps : []
-  if (timestamps.length) {
-    suffix += '\nConversation timeline:\n' + timestamps
-      .map(ts => `- ${formatDate(new Date(ts))}`)
-      .join('\n')
-  }
-  return suffix
-}
-
-/**
  * 取本轮引用图
  *
  * 四家 provider 分支共用：非 Orignal 模式直接空结果，否则统一走 quotedImage
@@ -595,9 +492,8 @@ class Core {
     const useCast = userData.cast || {}
     if (use === 'claude') { // 使用接口 ##############################
       // slack已经不可用，移除
-      let keys = Config.claudeApiKey?.split(/[,;]/).map(key => key.trim()).filter(key => key)
-      let choiceIndex = Math.floor(Math.random() * keys.length)
-      let key = keys[choiceIndex]
+      const keyScope = cooldownKeyOf(Config)
+      const key = selectStickyKey(Config.claudeApiKey, opt.conversationKey, keyScope)
       logger.info(`使用API Key：${maskSecret(key)}`)
       {
         let errorMessage = ''
@@ -614,7 +510,8 @@ class Core {
         let promptForClaude = prompt
         // 稳定段在前，动态段（群上下文 / message_id / 时间）统一排到最后，
         // 否则每轮都变的内容会把后面的稳定内容挡在缓存前缀之外。
-        let system = mergeSystemPrompt(opt.system.claude || '', e)
+        let claudeBaseSystem = mergeSystemPrompt(opt.system.claude || '', e, Config)
+        let claudeSystemAddition = ''
         let claudeSystemDynamic = ''
         let option = {
           stream: false,
@@ -633,7 +530,7 @@ class Core {
           } = await collectTools(e)
           claudeTools = Object.keys(funcMap).map(k => funcMap[k].tool)
           promptAddition && (promptForClaude += promptAddition)
-          systemAddition && (system += systemAddition)
+          claudeSystemAddition = systemAddition || ''
           claudeSystemDynamic = systemDynamic || ''
 
           const forceToolByKeyword = Config.enableForceToolKeywords !== false &&
@@ -654,36 +551,46 @@ class Core {
         // 群聊记录、message_id、当前时间、群聊自检提示每轮/每场景都可能变，一律不进 system
         // ——Anthropic 的缓存断点打在 system 末尾，混进会变的内容整段就缓存不了。
         const group = await collectGroupContext(e, opt.settings)
-        if (group.enabled) {
-          system = system.replaceAll('[name]', group.stableBotName || 'Claude')
-        }
-        // 群记录快照拼在 [name] 替换之后：群友聊天正文里的 [name] 字面量不得被换成人设名，
-        // 而缓存断点要一路覆盖到群记录末尾（群记录是伪动态，不再走 turnContext）。
-        if (group.stable) {
-          system += '\n' + group.stable
-        }
+        let system = assembleStableSystem({
+          base: claudeBaseSystem,
+          addition: claudeSystemAddition,
+          group,
+          defaultName: 'Claude'
+        })
         option.system = system
         // 断点打在整段 system 末尾：群记录快照已拼进稳定段，缓存必须一路覆盖到它末尾
         option.systemStableLength = option.system.length
-        option.turnContext = wrapTurnContext(groupContextBody(group), [
-          claudeSystemDynamic,
-          buildDynamicSystemSuffix({ replyTimestamps: conversation.replyTimestamps })
-        ], group.isGroup)
+        option.turnContext = assembleTurnContext({
+          group,
+          dynamic: claudeSystemDynamic,
+          replyTimestamps: conversation.replyTimestamps,
+          isGroup: group.isGroup,
+          cfg: Config
+        })
         const quoted = await collectQuotedImages(e, opt.prepared)
         applyQuotedMedias(option, quoted.medias)
         // 上下文注入：文本记忆在 prepared 上，一轮只拉取一次（docs/adr/0016）
         option.system = await withContextInjection(opt.prepared, Config, option.system, conversation)
         // 缓存存基础 system（含上下文注入文本）；提示按本次尝试单独追加（prepared 跨主备复用）
         option.system = appendGroupAutoReplyPrompt(resolveTurnSystem(opt.prepared, option.system, quoted.failed > 0), opt)
-        return await client.sendMessage(promptForClaude, option)
+        try {
+          const result = await client.sendMessage(promptForClaude, option)
+          noteKeySuccess(keyScope, key)
+          return result
+        } catch (err) {
+          markKeyFailure(keyScope, key, classifyError(err), retryAfterSecondsOf(err))
+          throw err
+        }
       }
     } else if (use === 'gemini') { // 使用接口 ##############################
       const __gp = { t0: Date.now() }
+      const keyScope = cooldownKeyOf(Config)
+      const geminiKey = selectStickyKey(Config.geminiKey, opt.conversationKey, keyScope)
       let client = new CustomGoogleGeminiClient({
         config: Config, fetch: opt.request, onToolStart: opt.onToolStart, ...opt.history,
         e,
         userId: e.sender.user_id,
-        key: Config.getGeminiKey,
+        key: geminiKey,
         model: Config.geminiModel,
         baseUrl: Config.geminiBaseUrl,
         providerName: opt.providerName,
@@ -732,23 +639,24 @@ class Core {
 
       // system 只放稳定段：人设 → 插件清单 → 常量提示；
       // 群聊记录、message_id、当前时间走 turnContext，不参与 system。
-      let system = mergeSystemPrompt(opt.system.gemini, e)
-      system += geminiSystemAddition
+      const geminiBaseSystem = mergeSystemPrompt(opt.system.gemini, e, Config)
 
       const group = await collectGroupContext(e, opt.settings)
       __gp.group = Date.now()
-      if (group.enabled) {
-        system = system.replaceAll('[name]', group.stableBotName || 'GeminiPro')
-      }
-      // 群记录快照拼在 [name] 替换之后、上下文注入之前
-      if (group.stable) {
-        system += '\n' + group.stable
-      }
+      const system = assembleStableSystem({
+        base: geminiBaseSystem,
+        addition: geminiSystemAddition,
+        group,
+        defaultName: 'GeminiPro'
+      })
       option.system = system
-      option.turnContext = wrapTurnContext(groupContextBody(group), [
-        geminiSystemDynamic,
-        buildDynamicSystemSuffix({ replyTimestamps: conversation.replyTimestamps })
-      ], group.isGroup)
+      option.turnContext = assembleTurnContext({
+        group,
+        dynamic: geminiSystemDynamic,
+        replyTimestamps: conversation.replyTimestamps,
+        isGroup: group.isGroup,
+        cfg: Config
+      })
       option.replyPureTextCallback = opt.settings.replyPureTextCallback || (async (msg) => {
         if (msg) {
           await e.reply(msg, true)
@@ -766,7 +674,14 @@ class Core {
       option.system = await withContextInjection(opt.prepared, Config, option.system, conversation)
       __gp.inject = Date.now()
       option.system = appendGroupAutoReplyPrompt(resolveTurnSystem(opt.prepared, option.system, quotedFailed), opt)
-      const __gr = await client.sendMessage(prompt, option)
+      let __gr
+      try {
+        __gr = await client.sendMessage(prompt, option)
+        noteKeySuccess(keyScope, geminiKey)
+      } catch (err) {
+        markKeyFailure(keyScope, geminiKey, classifyError(err), retryAfterSecondsOf(err))
+        throw err
+      }
       __gp.api = Date.now()
       if (Config.debug) logger.mark(`[PERF-G] 引用图=${__gp.quoted - __gp.t0}ms 工具=${(__gp.tools || __gp.quoted) - __gp.quoted}ms 群上下文=${__gp.group - (__gp.tools || __gp.quoted)}ms 拼装=${__gp.inject - __gp.group}ms API=${__gp.api - __gp.inject}ms`)
       return __gr
@@ -785,22 +700,22 @@ class Core {
           ...opt.settings,
           groupContextLength
         })
-        let instructions = mergeSystemPrompt(opt.system.responses || Config.responsesSystemPrompt, e)
-        if (extraSystemMessage) instructions += extraSystemMessage
-        if (group.enabled) {
-          instructions = instructions.replaceAll('[name]', group.stableBotName || 'ChatGPT')
-        }
-        // 群记录快照在上下文注入之前拼进 system：注入文本来自外部端点、每轮可能变
-        if (group.stable) {
-          instructions += '\n' + group.stable
-        }
+        let instructions = assembleStableSystem({
+          base: mergeSystemPrompt(opt.system.responses || Config.responsesSystemPrompt, e, Config),
+          addition: extraSystemMessage,
+          group,
+          defaultName: 'ChatGPT'
+        })
         // 上下文注入来自外部端点、每轮可能变，放在稳定段之后
         instructions = await withContextInjection(opt.prepared, Config, instructions, conversation)
         instructions = appendGroupAutoReplyPrompt(instructions, opt)
-        const turnContext = wrapTurnContext(groupContextBody(group), [
-          extraSystemDynamic,
-          buildDynamicSystemSuffix({ replyTimestamps: conversation.replyTimestamps })
-        ], group.isGroup)
+        const turnContext = assembleTurnContext({
+          group,
+          dynamic: extraSystemDynamic,
+          replyTimestamps: conversation.replyTimestamps,
+          isGroup: group.isGroup,
+          cfg: Config
+        })
         return { instructions, turnContext }
       }
 
@@ -964,24 +879,22 @@ class Core {
           ...opt.settings,
           groupContextLength
         })
-        let system = mergeSystemPrompt(promptPrefix, e)
-        if (extraSystemMessage) {
-          system += extraSystemMessage
-        }
-        if (group.enabled) {
-          system = system.replaceAll('[name]', group.stableBotName || 'ChatGPT')
-        }
-        // 群记录快照在上下文注入之前拼进 system：注入文本来自外部端点、每轮可能变
-        if (group.stable) {
-          system += '\n' + group.stable
-        }
+        let system = assembleStableSystem({
+          base: mergeSystemPrompt(promptPrefix, e, Config),
+          addition: extraSystemMessage,
+          group,
+          defaultName: 'ChatGPT'
+        })
         // 上下文注入来自外部端点、每轮可能变，放在稳定段之后
         system = await withContextInjection(opt.prepared, Config, system, conversation)
         system = appendGroupAutoReplyPrompt(system, opt)
-        const turnContext = wrapTurnContext(groupContextBody(group), [
-          extraSystemDynamic,
-          buildDynamicSystemSuffix({ replyTimestamps: conversation.replyTimestamps })
-        ], group.isGroup)
+        const turnContext = assembleTurnContext({
+          group,
+          dynamic: extraSystemDynamic,
+          replyTimestamps: conversation.replyTimestamps,
+          isGroup: group.isGroup,
+          cfg: Config
+        })
         return { system, turnContext }
       }
       // 引用图先取：失败提示按每次尝试单独追加（缓存存基础 system，含上下文注入文本）
@@ -1557,34 +1470,6 @@ async function collectTools(e) {
     systemDynamic,
     promptAddition
   }
-}
-
-/** 呆毛版 在 prompt 中替换文本使用 e.sender 信息 */
-function replacePromptForSenderMsg(e, systemMsg = "") {
-  const getCurrentDate = () => {
-    const date = new Date();
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  };
-  const getCurrentTime = () => {
-    const date = new Date();
-    const hours = String(date.getHours()).padStart(2, '0');
-    const minutes = String(date.getMinutes()).padStart(2, '0');
-    return `${hours}:${minutes}`;
-  };
-  systemMsg = systemMsg.replace(/_sender_name_/igm, e.sender.card || e.sender.nickname)
-  systemMsg = systemMsg.replace(/_sender_id_/igm, e.sender.user_id)
-  systemMsg = systemMsg.replace(/_sender_gender_/igm, e.sender.sex)
-  systemMsg = systemMsg.replace(/_sender_age_/igm, e.sender.age)
-  systemMsg = systemMsg.replace(/_sender_area_/igm, e.sender.area)
-  systemMsg = systemMsg.replace(/_sender_role_/igm, `${e.sender.role == "owner" ? '群主' : `${e.sender.role == "admin" ? '管理员' : ''}`}`)
-  systemMsg = systemMsg.replace(/_sender_title_/igm, e.sender.title)
-  systemMsg = systemMsg.replace(/_date_/igm, getCurrentDate())
-  systemMsg = systemMsg.replace(/_time_/igm, getCurrentTime())
-  systemMsg = systemMsg.replace(/_sender_groupid_/igm, e.group_id || e.sender.user_id)
-  return systemMsg;
 }
 
 export default new Core()

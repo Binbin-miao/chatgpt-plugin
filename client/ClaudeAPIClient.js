@@ -13,6 +13,46 @@ import { buildClaudeImageBlocks, pickMediaList } from '../utils/visionPayload.js
 const BASEURL = 'https://api.anthropic.com'
 
 /**
+ * 在发给 Anthropic 的请求副本上，给「本轮之前的最后一条稳定历史消息」打缓存断点。
+ *
+ * 只打在 history 已有的消息上，不碰本轮（最后一条）消息：turnContext 并进本轮、下一轮
+ * 会消失，打在它上面只增写不命中。只改请求副本，调用方的 messages / 落库 history 里的
+ * 对象与 content 数组都不原地修改。Anthropic 要求 cache_control 只能挂在合法内容块上，
+ * 挂在 tool_use / tool_result 等块上会破坏工具配对，因此只挂最后一个 text 块，找不到就跳过。
+ * （system 已用 1 个断点，这里再加 1 个，共 2 个，不超过 Anthropic 的 4 个上限。）
+ */
+function attachHistoryCacheBreakpoint (messages) {
+  if (!Array.isArray(messages) || messages.length < 2) return messages
+  const targetIndex = messages.length - 2
+  const target = messages[targetIndex]
+  if (!target || !['user', 'assistant'].includes(target.role)) return messages
+
+  let blocks
+  if (typeof target.content === 'string') {
+    if (!target.content) return messages
+    blocks = [{ type: 'text', text: target.content }]
+  } else if (Array.isArray(target.content)) {
+    blocks = target.content.map(part => (part && typeof part === 'object' ? { ...part } : part))
+  } else {
+    return messages
+  }
+  let blockIndex = -1
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const block = blocks[i]
+    if (block?.type === 'text' && typeof block.text === 'string') {
+      blockIndex = i
+      break
+    }
+  }
+  if (blockIndex < 0) return messages
+  blocks[blockIndex] = { ...blocks[blockIndex], cache_control: { type: 'ephemeral' } }
+  return messages.map((message, index) => {
+    if (!message || typeof message !== 'object') return message
+    return index === targetIndex ? { ...message, content: blocks } : { ...message }
+  })
+}
+
+/**
  * @typedef {Object} Content
  * @property {string} model
  * @property {string} system
@@ -167,7 +207,7 @@ export class ClaudeAPIClient extends BaseClient {
     body = Object.assign(body, {
       model: opt.model || this.model || 'claude-3-opus-20240229',
       max_tokens: opt.max_tokens || 65536,
-      messages,
+      messages: attachHistoryCacheBreakpoint(messages),
       stream: false
     })
     if (Number.isFinite(opt.temperature)) {

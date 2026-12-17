@@ -1,4 +1,11 @@
 import { randomUUID } from 'node:crypto'
+import { estimateMessageTokens } from './tokenBudget.js'
+import {
+  classifyError, cooldownKeyOf, isCooling, isContextOverflowError,
+  markFailure, noteSuccess, retryAfterSecondsOf
+} from './providerHealth.js'
+
+export { CONTEXT_OVERFLOW_KEYWORDS, isContextOverflowError } from './providerHealth.js'
 
 /** 每次尝试独占历史缓冲，失败尝试不会污染已完成会话。 */
 export function createAttemptHistory(type, messages = []) {
@@ -20,50 +27,83 @@ export function createAttemptHistory(type, messages = []) {
   }
 }
 
-/**
- * 「疑似上下文超限」的关键字表。
- *
- * 各家措辞互不相同，还会在句式里塞自己的上限数字，只能做小写子串匹配。
- * 新增一家只改这张表——业务代码里不许再另写 `includes('context_length_exceeded')`。
- */
-export const CONTEXT_OVERFLOW_KEYWORDS = [
-  'context_length_exceeded',
-  'context length exceeded',
-  'maximum context length',
-  'exceeds the maximum number of tokens',
-  'prompt is too long',
-  'exceed context limit'
-]
-
-/** 是否疑似上下文超限（决定「不参与回退重试」与「先裁后清」两条策略） */
-export function isContextOverflowError(error) {
-  const message = String(error?.message ?? '').toLowerCase()
-  return Boolean(message) && CONTEXT_OVERFLOW_KEYWORDS.some(keyword => message.includes(keyword))
+function nextEligible(planned, from) {
+  for (let j = from; j < planned.length; j += 1) {
+    if (!isCooling(cooldownKeyOf(planned[j]))) return j
+  }
+  return -1
 }
 
 export async function runProviderFallback(main, backup, execute, { enabled = true, onRetry = () => {} } = {}) {
   const state = { irreversible: false, requested: false }
-  const attempts = enabled ? [main, main, ...(backup ? [backup] : [])] : [main]
-  for (let i = 0; i < attempts.length; i++) {
+  const planned = enabled ? [main, main, ...(backup ? [backup] : [])] : [main]
+  let lastErr
+  let i = 0
+  while (i < planned.length) {
+    const row = planned[i]
+    const key = cooldownKeyOf(row)
+    if (isCooling(key)) {
+      const next = nextEligible(planned, i + 1)
+      if (next >= 0) {
+        onRetry(planned[next], next)
+        i = next
+        continue
+      }
+      // 所有候选都在冷却：本轮还没发过请求时至少试最后一个候选一次，不能直接断流
+      if (lastErr) throw lastErr
+      const last = planned.length - 1
+      if (i !== last) {
+        onRetry(planned[last], last)
+        i = last
+        continue
+      }
+    }
     state.requested = false
     try {
-      const result = await execute(attempts[i], state)
-      if (result?.refused) return result
+      const result = await execute(row, state)
+      if (result?.refused) {
+        noteSuccess(key)
+        return result
+      }
       if (!result?.text?.trim() && !result?.noMsg && !state.irreversible) {
         throw new Error('模型未返回有效回复')
       }
+      noteSuccess(key)
       return result
     } catch (err) {
+      lastErr = err
       // 超限不可回退：换一条同协议通道不会让 payload 变小，重试一次就是再烧一次满额请求
       if (isContextOverflowError(err)) throw err
-      if (state.irreversible || !state.requested || err.noRetry || err.name === 'AbortError' && err.userCancelled || i === attempts.length - 1) throw err
-      onRetry(attempts[i + 1], i + 1)
+      if (state.irreversible || !state.requested || err.noRetry || (err.name === 'AbortError' && err.userCancelled)) throw err
+      const kind = classifyError(err)
+      // 鉴权 / 请求格式错误重试也不会变，直接抛给上层（不再原样打 3 次）
+      if (kind === 'auth' || kind === 'bad_request') throw err
+      if (kind === 'rate_limit' || kind === 'server' || kind === 'network') {
+        markFailure(key, kind, retryAfterSecondsOf(err))
+      }
+      // 冷却中的候选（含刚失败的主候选）跳过，直接换下一个；全都不可用则抛出本次错误
+      const next = nextEligible(planned, i + 1)
+      if (next < 0) throw err
+      onRetry(planned[next], next)
+      i = next
     }
   }
+  throw lastErr
 }
 
 /** 裁剪时保留的比例：一次裁到 70%，下次裁之前能稳定几十轮 */
 const TRIM_RATIO = 0.7
+/** 与 `ChatGPTAPI._buildMessages` 相同的 20% 安全余量：估算终究是估算，边界上宁可早裁 */
+const TOKEN_SAFETY_RATIO = 1.2
+/**
+ * 请求期才出现、落库历史里没有的内容要预留预算：
+ * - `turnContext`（群快照、时间等）每轮都变化，体量至少按 promptBudget 的 10% 留；
+ * - `system` 与本轮提问（含图片/工具字段）再加 512 token 的固定开销。
+ * 不预留的话，历史刚好卡在预算线时，下一轮 `_buildMessages` 会从头部丢消息，前缀每轮前移，
+ * 提示词缓存整段失效——不是把预算压得越保守越好，而是留出请求期的真实开销。
+ */
+const TURN_CONTEXT_RESERVE_RATIO = 0.1
+const MESSAGE_OVERHEAD_RESERVE = 512
 
 /** 向下取偶：Gemini 的 contents 必须 user/model 交替，奇数会从错误角色开始 */
 function evenFloor(n) {
@@ -100,16 +140,17 @@ export function trimConversation(messages, config, provider = null) {
   const outTokens = provider ? (rowOut || 65536) : (Number(config.apiMaxToken) || 65536)
   // 输出预留吃掉整个窗口时预算会变成 1，历史被砍到只剩 2 条；照客户端守卫的写法兜住
   const budget = Math.max(1, windowTokens > outTokens ? windowTokens - outTokens : windowTokens - 1)
-  // 中文约 1 字 1 token、英文约 4 字符 1 token，按 1.5 折中：宁可裁早一点，也不要把
-  // 中文历史算得太乐观而撞上真实上限
-  const charCap = Math.max(1, Math.floor(budget * 1.5))
-  let chars = result.reduce((n, m) => n + m.content.length, 0)
+  // 与 `_buildMessages` 共用同一套估算（CJK 1.2/字、其余 4 字符/token、每条 4 token 开销），
+  // 并留出请求期 turnContext / system / 本轮提问的余量，避免历史存下来后组包时再被从头部丢。
+  const reserve = Math.ceil(budget * TURN_CONTEXT_RESERVE_RATIO) + MESSAGE_OVERHEAD_RESERVE
+  const tokenCap = Math.max(1, budget - reserve)
+  let tokens = result.reduce((sum, m) => sum + estimateMessageTokens(m), 0)
   // 与条数分支同构：涨过上界才裁，一次裁到 70%。触发线与目标线必须分开，
   // 否则裁完刚好等于目标线，下一轮加一对又超，等于每轮丢一对——正是要消灭的滑窗。
-  if (chars > charCap) {
-    const charTarget = Math.floor(charCap * TRIM_RATIO)
-    while (result.length > 2 && chars > charTarget) {
-      chars -= result[0].content.length + result[1].content.length
+  if (tokens * TOKEN_SAFETY_RATIO > tokenCap) {
+    const tokenTarget = tokenCap * TRIM_RATIO
+    while (result.length > 2 && tokens * TOKEN_SAFETY_RATIO > tokenTarget) {
+      tokens -= estimateMessageTokens(result[0]) + estimateMessageTokens(result[1])
       result = result.slice(2)
     }
   }
