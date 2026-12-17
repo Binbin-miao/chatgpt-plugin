@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { runProviderFallback, createAttemptHistory, trimConversation, trimForOverflow, isContextOverflowError } from '../utils/providerFallback.js'
+import { ChatGPTAPI } from '../utils/openai/chatgpt-api.js'
 
 const main = { id: 'main' }, backup = { id: 'backup' }
 test('主失败重试一次再备用，下一轮重新优先主；独立任务只调用一次', async () => {
@@ -85,12 +86,14 @@ test('0 表示不按条数裁，交给 token 预算', () => {
 })
 
 test('token 预算分支：超预算也一次裁到 70%，不会连轮丢一条', () => {
-  const longPairs = n => Array.from({ length: n }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'x'.repeat(4000) }))
+  // CJK 重消息：每条 1000 中文字 ≈ 1204 token，40 条 ≈ 4.8 万 token，×1.2 超过预算线
+  const longPairs = n => Array.from({ length: n }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: '中'.repeat(1000) }))
   const cfg = { chatgptBlockCount: 0, maxModelTokens: 128000, apiMaxToken: 65536 }
   const out = trimConversation(longPairs(40), cfg)
   const chars = out.reduce((n, m) => n + m.content.length, 0)
-  // budget = 128000 - 65536 = 62464，字符上限 = budget * 2 = 124928，裁到 70% ≈ 87449
-  assert.ok(chars <= 87449, `应收敛到 70% 预算以内，实际 ${chars}`)
+  // budget = 128000 - 65536 = 62464；预留 turnContext 10% + 512 后 tokenCap = 55705；
+  // 目标线 = tokenCap × 0.7 = 38993.5 token；按 CJK 1.2 token/字反推约 27079 字。
+  assert.ok(chars <= 27079, `应收敛到 70% 预算以内，实际 ${chars}`)
   assert.ok(out.length < 40)
   assert.equal(out.length % 2, 0)
 
@@ -195,9 +198,43 @@ test('trimForOverflow：100 条短消息确实能裁动，且结果比原来短'
 })
 
 test('trimForOverflow 的窗口口径按「本次实际尝试的通道行」算，不许按全局 128k', () => {
-  // 60 条 × 2500 字符 = 15 万字符：128k 窗口下要裁，200k 窗口下不该动
-  const messages = Array.from({ length: 60 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: 'x'.repeat(2500) }))
-  assert.ok(trimForOverflow(messages, { chatgptBlockCount: 0 }, { type: 'api' }), 'api 行 128k 窗口，15 万字符超预算')
+  // 60 条 × 750 中文字 ≈ 54,240 token：×1.2 超 api 预算线（约 55.7k），但在 claude 的 200k 窗口内
+  const messages = Array.from({ length: 60 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: '中'.repeat(750) }))
+  assert.ok(trimForOverflow(messages, { chatgptBlockCount: 0 }, { type: 'api' }), 'api 行 128k 窗口，5.4 万 token 超预算')
   assert.equal(trimForOverflow(messages, { chatgptBlockCount: 0 }, { type: 'claude' }), null,
     'claude 行没有 maxModelTokens，必须按 200k 算，不许被当成 128k 裁掉一半')
+})
+
+test('统一 token 口径：CJK 重历史裁剪后进入 _buildMessages 不再二次丢消息', async () => {
+  const history = Array.from({ length: 200 }, (_, i) => ({
+    role: i % 2 ? 'assistant' : 'user',
+    content: '中'.repeat(200)
+  }))
+  const config = { chatgptBlockCount: 0, maxModelTokens: 128000, apiMaxToken: 65536 }
+  const trimmed = trimConversation(history, config)
+  assert.ok(trimmed.length >= history.length * 0.3, `保留历史不应少于 30%，实际 ${trimmed.length}/${history.length}`)
+  assert.equal(trimmed.length % 2, 0)
+
+  const attempt = createAttemptHistory('api', trimmed)
+  const api = new ChatGPTAPI({
+    apiKey: 'fixture-key',
+    apiBaseUrl: 'https://fixture.example/v1',
+    completionParams: { model: 'gpt-4o-mini' },
+    systemMessage: '系'.repeat(2000),
+    maxModelTokens: 128000,
+    maxResponseTokens: 65536,
+    ...attempt
+  })
+  const currentMessages = [{
+    id: 'current-turn',
+    role: 'user',
+    text: '新问题',
+    originalContent: '新问题',
+    parentMessageId: attempt.parentMessageId
+  }]
+  const { trimInfo } = await api._buildMessages(currentMessages, {
+    turnContext: '群'.repeat(1000)
+  }, {})
+  assert.equal(trimInfo.trimmed, false, `裁剪后的历史不得在组包阶段再被丢：${JSON.stringify(trimInfo)}`)
+  assert.equal(trimInfo.droppedHistoryMessages, 0)
 })
