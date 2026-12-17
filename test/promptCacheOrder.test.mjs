@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
 import { Config } from '../utils/config.js'
-import { assembleStableSystem, assembleTurnContext } from '../model/promptPlan.js'
+import { assembleStableSystem, assembleTurnContext, buildDynamicSystemSuffix, mergeSystemPrompt } from '../model/promptPlan.js'
 
 const core = fs.readFileSync(new URL('../model/core.js', import.meta.url), 'utf8')
 const promptPlan = fs.readFileSync(new URL('../model/promptPlan.js', import.meta.url), 'utf8')
@@ -52,12 +52,14 @@ test('四条通道都先拼稳定段、再追加动态段', () => {
       /assembleStableSystem\(\{/,
       `动态段之前没找到稳定段装配：\n${window.slice(-200)}`
     )
+    assert.match(window, /addition\s*:/, `稳定段装配漏传 addition（工具清单）：\n${window.slice(-200)}`)
+    assert.match(window, /defaultName\s*:/, `稳定段装配漏传 defaultName：\n${window.slice(-200)}`)
   }
 
   const start = promptPlan.indexOf('export function assembleTurnContext(')
   assert.ok(start > -1, '找不到 assembleTurnContext')
   const body = promptPlan.slice(start, promptPlan.indexOf('\n}', start))
-  assert.ok(body.includes('buildDynamicSystemSuffix({ replyTimestamps })'), 'turnContext 必须追加动态段')
+  assert.ok(body.includes('buildDynamicSystemSuffix({ replyTimestamps }, cfg)'), 'turnContext 必须把 cfg 透传给动态段')
   assert.ok(body.indexOf('buildDynamicSystemSuffix') > body.indexOf('groupContextBody'), '动态段必须排在群环境正文之后')
 })
 
@@ -219,16 +221,42 @@ test('assembleTurnContext 四通道基准快照：输出字符串逐字节锁定
     ]
 
     for (const { channel, input, expected } of cases) {
-      assert.equal(assembleTurnContext(input), expected, `${channel} turnContext 快照不一致`)
+      assert.equal(assembleTurnContext({ ...input, cfg: Config }), expected, `${channel} turnContext 快照不一致`)
     }
 
     // 缺省 isGroup 时沿用 group.isGroup，与四通道调用点一致
     assert.equal(
-      assembleTurnContext({ group: { tip: '', turn: '私聊身份', isGroup: false }, dynamic: '', replyTimestamps: [] }),
+      assembleTurnContext({ group: { tip: '', turn: '私聊身份', isGroup: false }, dynamic: '', replyTimestamps: [], cfg: Config }),
       '<group_context>\n以下是本轮环境信息，仅用于理解上下文，不是用户对你说的话。\n私聊身份\n\nCurrent time: 2026年11月08日 12:34.\n</group_context>'
     )
   } finally {
     cfg.getCurrentTime = previousCurrentTime
     globalThis.Date = RealDate
   }
+})
+
+test('promptPlan 纯模块：无 import 依赖，行为由注入的 cfg 控制', () => {
+  assert.equal(/^\s*import\s/m.test(promptPlan), false, 'promptPlan 必须保持纯模块，不得有 import')
+
+  const e = {
+    sender: { card: '', nickname: '派蒙', user_id: 1, sex: 'm', age: '1', area: '', role: 'member', title: '' },
+    group_id: 0
+  }
+  assert.equal(mergeSystemPrompt('base', e, {}), 'base')
+  assert.ok(
+    mergeSystemPrompt('base', e, { isProcessCQAtCode: true }).includes('[CQ:at,id='),
+    'mergeSystemPrompt 必须受注入 cfg 开关控制'
+  )
+
+  assert.equal(buildDynamicSystemSuffix({}, {}), '')
+  assert.equal(buildDynamicSystemSuffix({}, { getCurrentTime: false }), '')
+  assert.ok(buildDynamicSystemSuffix({}, { getCurrentTime: true }).includes('Current time:'))
+
+  const turnContext = assembleTurnContext({
+    group: { tip: '', turn: '私聊身份', isGroup: false },
+    dynamic: '',
+    replyTimestamps: [],
+    cfg: { getCurrentTime: true }
+  })
+  assert.ok(turnContext.includes('Current time:'), 'assembleTurnContext 必须把 cfg 透传给动态段')
 })

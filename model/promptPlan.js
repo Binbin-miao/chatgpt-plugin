@@ -1,5 +1,3 @@
-import { Config } from '../utils/config.js'
-
 const groupAutoReplyPrompt = '【群聊自主回复】\n本次回复由群聊自主回复触发，不代表群友正在与你对话。请结合群聊历史、@和引用，判断待回复消息是对谁说的；对象不明时，不要默认是你。若消息是对他人说的，可以第三方身份自然参与，但不要冒认他人的身份、发言或行为。不要输出判断过程。'
 
 /**
@@ -89,21 +87,21 @@ function replacePromptForSenderMsg(e, systemMsg = "") {
  * 这里的追加项在同一会话里内容不变，是 prompt 缓存唯一能命中的那一段。当前时间与对话
  * 时间线每轮都变，必须走 `buildDynamicSystemSuffix()` 并排在所有稳定内容之后。
  */
-export function mergeSystemPrompt(systemPrompt, e) {
+export function mergeSystemPrompt(systemPrompt, e, cfg = {}) {
   // 呆毛版 在 prompt 中替换文本使用 e.sender 信息
-  if (Config.isReplacePromptForSenderMsg) {
+  if (cfg.isReplacePromptForSenderMsg) {
     systemPrompt = replacePromptForSenderMsg(e, systemPrompt);
   }
   // 呆毛版 连接画图插件
-  if (Config.drawByJsonToPlugin) {
+  if (cfg.drawByJsonToPlugin) {
     systemPrompt += '\nIt is important that If I ask you to create a picture prompt or painting, please respond in English in a format suitable for Stable Diffusion. The prompt should include: {Character Description}, {Scene}, {Mood}, {Camera Angle}, {Lighting}, {Art Style}, {Architectural Style}. 其中角色使用词条形式，例如 `klee (genshin impact)`。 Return the message in JSON format like this:```json{"Tools": "Stable_Diffusion", "tags": "Your painting prompt in English", "msg": "Your role assistant content."}```'
   }
   // 呆毛版 CQ At 群友
-  if (Config.isProcessCQAtCode) {
+  if (cfg.isProcessCQAtCode) {
     systemPrompt += "\n如果你想要At某个用户，请在回复中使用格式 [CQ:at,id=用户id号]，例如 [CQ:at,id=123456]。注意：使用At码后不要再重复写用户昵称，直接继续你的回复内容即可。"
   }
   // 已不可用
-  if (Config.enableChatSuno) {
+  if (cfg.enableChatSuno) {
     systemPrompt += '如果我要求你生成音乐或写歌，你需要回复适合Suno生成音乐的信息。请使用Verse、Chorus、Bridge、Outro和End等关键字对歌词进行分段，如[Verse 1]。音乐信息需要使用markdown包裹的JSON格式回复给我，结构为```json{"option": "Suno", "tags": "style", "title": "title of the song", "lyrics": "lyrics"}```。'
   }
   return systemPrompt
@@ -133,8 +131,8 @@ function formatDate(date) {
  * @param {number[]} [opt.replyTimestamps] 本轮引用到的时间戳
  * @returns {string}
  */
-export function buildDynamicSystemSuffix (opt = {}) {
-  if (!Config.getCurrentTime) return ''
+export function buildDynamicSystemSuffix (opt = {}, cfg = {}) {
+  if (!cfg.getCurrentTime) return ''
   let suffix = `\nCurrent time: ${formatDate(new Date())}.`
   const timestamps = Array.isArray(opt.replyTimestamps) ? opt.replyTimestamps : []
   if (timestamps.length) {
@@ -171,12 +169,12 @@ export function assembleStableSystem({ base, addition, group, defaultName }) {
 /**
  * 四通道共用的 turnContext 装配：群环境正文 + 本通道动态段 + 当前时间/时间线。
  *
- * @param {{group: object, dynamic?: string, replyTimestamps?: number[], isGroup?: boolean}} plan
+ * @param {{group: object, dynamic?: string, replyTimestamps?: number[], isGroup?: boolean, cfg?: object}} plan
  * @returns {string}
  */
-export function assembleTurnContext({ group, dynamic, replyTimestamps, isGroup } = {}) {
+export function assembleTurnContext({ group, dynamic, replyTimestamps, isGroup, cfg = {} } = {}) {
   return wrapTurnContext(groupContextBody(group), [
     dynamic,
-    buildDynamicSystemSuffix({ replyTimestamps })
+    buildDynamicSystemSuffix({ replyTimestamps }, cfg)
   ], isGroup === undefined ? group?.isGroup : isGroup)
 }

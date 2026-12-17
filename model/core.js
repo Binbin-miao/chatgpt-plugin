@@ -510,7 +510,7 @@ class Core {
         let promptForClaude = prompt
         // 稳定段在前，动态段（群上下文 / message_id / 时间）统一排到最后，
         // 否则每轮都变的内容会把后面的稳定内容挡在缓存前缀之外。
-        let claudeBaseSystem = mergeSystemPrompt(opt.system.claude || '', e)
+        let claudeBaseSystem = mergeSystemPrompt(opt.system.claude || '', e, Config)
         let claudeSystemAddition = ''
         let claudeSystemDynamic = ''
         let option = {
@@ -564,7 +564,8 @@ class Core {
           group,
           dynamic: claudeSystemDynamic,
           replyTimestamps: conversation.replyTimestamps,
-          isGroup: group.isGroup
+          isGroup: group.isGroup,
+          cfg: Config
         })
         const quoted = await collectQuotedImages(e, opt.prepared)
         applyQuotedMedias(option, quoted.medias)
@@ -638,7 +639,7 @@ class Core {
 
       // system 只放稳定段：人设 → 插件清单 → 常量提示；
       // 群聊记录、message_id、当前时间走 turnContext，不参与 system。
-      const geminiBaseSystem = mergeSystemPrompt(opt.system.gemini, e)
+      const geminiBaseSystem = mergeSystemPrompt(opt.system.gemini, e, Config)
 
       const group = await collectGroupContext(e, opt.settings)
       __gp.group = Date.now()
@@ -653,7 +654,8 @@ class Core {
         group,
         dynamic: geminiSystemDynamic,
         replyTimestamps: conversation.replyTimestamps,
-        isGroup: group.isGroup
+        isGroup: group.isGroup,
+        cfg: Config
       })
       option.replyPureTextCallback = opt.settings.replyPureTextCallback || (async (msg) => {
         if (msg) {
@@ -699,7 +701,7 @@ class Core {
           groupContextLength
         })
         let instructions = assembleStableSystem({
-          base: mergeSystemPrompt(opt.system.responses || Config.responsesSystemPrompt, e),
+          base: mergeSystemPrompt(opt.system.responses || Config.responsesSystemPrompt, e, Config),
           addition: extraSystemMessage,
           group,
           defaultName: 'ChatGPT'
@@ -711,7 +713,8 @@ class Core {
           group,
           dynamic: extraSystemDynamic,
           replyTimestamps: conversation.replyTimestamps,
-          isGroup: group.isGroup
+          isGroup: group.isGroup,
+          cfg: Config
         })
         return { instructions, turnContext }
       }
@@ -877,7 +880,7 @@ class Core {
           groupContextLength
         })
         let system = assembleStableSystem({
-          base: mergeSystemPrompt(promptPrefix, e),
+          base: mergeSystemPrompt(promptPrefix, e, Config),
           addition: extraSystemMessage,
           group,
           defaultName: 'ChatGPT'
@@ -889,7 +892,8 @@ class Core {
           group,
           dynamic: extraSystemDynamic,
           replyTimestamps: conversation.replyTimestamps,
-          isGroup: group.isGroup
+          isGroup: group.isGroup,
+          cfg: Config
         })
         return { system, turnContext }
       }
