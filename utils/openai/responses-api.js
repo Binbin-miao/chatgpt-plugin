@@ -162,7 +162,12 @@ export class ResponsesAPI {
     } = completionParams
 
     const controller = timeoutMs ? new AbortController() : undefined
-    const timeout = timeoutMs ? setTimeout(() => controller.abort(), timeoutMs) : undefined
+    let timedOut = false
+    // 到点只能记标志再 abort：若直接把 abort 的 AbortError 漏出去，classifyError 会归成
+    // 'aborted'（不冷却、不跳过同主通道第 2 次尝试），responses 通道要等 2×120s 才切备用。
+    // 下面 catch 里统一转成 TimeoutError（归 'network' 触发冷却），与 chatgpt-api.js 的
+    // pTimeout 口径对齐，120s 就切备用。
+    const timeout = timeoutMs ? setTimeout(() => { timedOut = true; controller.abort() }, timeoutMs) : undefined
     const body = {
       ...requestParams,
       input: store ? mergeTurnContext(input, turnContext) : appendTurnContext(input, turnContext),
@@ -264,6 +269,13 @@ export class ResponsesAPI {
         responseOutput: response.output || [],
         usage: response.usage
       }
+    } catch (error) {
+      if (timedOut) {
+        const timeoutError = new Error('OpenAI responses timed out waiting for response')
+        timeoutError.name = 'TimeoutError'
+        throw timeoutError
+      }
+      throw error
     } finally {
       if (timeout) clearTimeout(timeout)
     }

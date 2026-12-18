@@ -10,6 +10,8 @@ const modelAttemptTimeoutMs = Number(timeoutDefinition?.[1])
 
 globalThis.logger = { info() {}, warn() {}, error() {}, debug() {}, mark() {} }
 const { ChatGPTAPI } = await import('../utils/openai/chatgpt-api.js')
+const { ResponsesAPI } = await import('../utils/openai/responses-api.js')
+const { classifyError } = await import('../utils/providerHealth.js')
 
 /** 空转若干轮微任务：mock 过的 setTimeout 不会自己推进，只能靠它把已就绪的 Promise 链跑完 */
 async function flushMicrotasks() {
@@ -93,4 +95,47 @@ test('ChatGPTAPI.sendMessage 在 MODEL_ATTEMPT_TIMEOUT_MS 到点后以超时错�
   t.mock.timers.tick(1)
   await rejected
   assert.equal(settled, true, '到点必须抛超时，交给上层切备用通道')
+})
+
+test('ResponsesAPI.sendMessage 到点抛 TimeoutError 并归 network（触发冷却，不等第 2 次同主通道）', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  let requests = 0
+  const client = new ResponsesAPI({
+    apiKey: 'fixture-key',
+    apiBaseUrl: 'https://hang-responses.example/v1',
+    providerName: 'hang',
+    maxModelTokens: 8192,
+    maxResponseTokens: 1024,
+    // 主通道挂起：与真实 fetch 一致，只在 abort 信号到来时拒绝，否则永不返回
+    fetch: (url, options) => {
+      requests++
+      return new Promise((resolve, reject) => {
+        options.signal.addEventListener('abort', () => reject(options.signal.reason), { once: true })
+      })
+    }
+  })
+
+  assert.equal(modelAttemptTimeoutMs, 120000, '用例推进的时间必须就是线上生效的超时值')
+  let settled = false
+  let caught
+  const pending = client.sendMessage('问题', { timeoutMs: modelAttemptTimeoutMs }).then(
+    value => { settled = true; return value },
+    error => { settled = true; caught = error; throw error }
+  )
+  const rejected = assert.rejects(pending, /OpenAI responses timed out waiting for response/)
+
+  await flushMicrotasks()
+  assert.equal(requests, 1, '请求应已发出并挂住')
+  assert.equal(settled, false, '未到点不应收场')
+
+  t.mock.timers.tick(modelAttemptTimeoutMs - 1)
+  await flushMicrotasks()
+  assert.equal(settled, false, '差 1 毫秒都不该超时')
+
+  t.mock.timers.tick(1)
+  await rejected
+  assert.equal(settled, true, '到点必须收场')
+  assert.equal(caught.name, 'TimeoutError')
+  // 漏出 AbortError 会被归成 'aborted'：不冷却也不跳过同主通道第 2 次，要等 240s 才切备用
+  assert.equal(classifyError(caught), 'network', '必须归 network 才会冷却并跳过重复 main')
 })
