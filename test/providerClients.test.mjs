@@ -516,9 +516,9 @@ test('Responses 思维链 summary 优先，content.reasoning_text 兜底', async
   }
 })
 
-// ===== 连接级重试：responses / claude 与 openai / gemini 对齐（最多 3 次、每次间隔 60 秒）=====
+// ===== 连接级重试：responses / claude 与 openai / gemini 对齐（最多 3 次、每次间隔 5 秒）=====
 
-test('Responses 与 Claude 连接错误按 3×60s 重试：三次失败后恢复，穷尽上限如实抛错', async t => {
+test('Responses 与 Claude 连接错误按 3×5s 重试：三次失败后恢复，穷尽上限如实抛错', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const flush = async () => { for (let i = 0; i < 3; i++) await new Promise(resolve => setImmediate(resolve)) }
   const payloads = {
@@ -539,16 +539,16 @@ test('Responses 与 Claude 连接错误按 3×60s 重试：三次失败后恢复
     const run = client.sendMessage('问题', {})
     await flush()
     assert.equal(calls, 1, type)
-    t.mock.timers.tick(59999)
+    t.mock.timers.tick(4999)
     await flush()
-    assert.equal(calls, 1, `${type} 未满 60 秒不得重试`)
+    assert.equal(calls, 1, `${type} 未满 5 秒不得重试`)
     t.mock.timers.tick(1)
     await flush()
     assert.equal(calls, 2, type)
-    t.mock.timers.tick(60000)
+    t.mock.timers.tick(5000)
     await flush()
     assert.equal(calls, 3, type)
-    t.mock.timers.tick(60000)
+    t.mock.timers.tick(5000)
     await flush()
     assert.equal(calls, 4, type)
     assert.equal((await run).text, '恢复')
@@ -564,7 +564,7 @@ test('Responses 与 Claude 连接错误按 3×60s 重试：三次失败后恢复
     const run = assert.rejects(client.sendMessage('问题', {}), /socket hang up/)
     for (let i = 0; i < 3; i++) {
       await flush()
-      t.mock.timers.tick(60000)
+      t.mock.timers.tick(5000)
     }
     await flush()
     await run

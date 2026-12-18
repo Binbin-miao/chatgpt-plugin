@@ -116,6 +116,12 @@ export const roleMap = {
 
 const defaultPropmtPrefix = ', a large language model trained by OpenAI. You answer as concisely as possible for each response (e.g. don’t be verbose). It is very important that you answer as concisely as possible, so please remember this. If you are generating a list, do not have too many items. Keep the number of items short.'
 
+// 单次模型尝试的兜底超时（毫秒）。原值 600000 让主通道请求发出去后一直挂着不报错时，
+// 用户要干等 10 分钟才轮到备用通道（2026-12-18 事故：15–17 点 33 次 600s 超时，备用 10–20s 就成功）。
+// 近 7 天 deepseek-v4.1-flash 3452 次请求：P90=41s、P99=159s，>120s 仅 60 次（1.7%），
+// 120s 后切备用比原地继续等划算。responses 与 api 两条通道共用这一处。
+export const MODEL_ATTEMPT_TIMEOUT_MS = 120000
+
 /**
  * 收集群聊环境：稳定的提示语留在 system，每轮都变的快照交给 turnContext。
  *
@@ -793,7 +799,7 @@ class Core {
       }
 
       const sendOptions = {
-        timeoutMs: 600000,
+        timeoutMs: MODEL_ATTEMPT_TIMEOUT_MS,
         instructions,
         turnContext: responsesTurnContext,
         completionParams,
@@ -923,7 +929,7 @@ class Core {
 
       this.chatGPTApi = new ChatGPTAPI(opts)
       let option = {
-        timeoutMs: 600000,
+        timeoutMs: MODEL_ATTEMPT_TIMEOUT_MS,
         completionParams,
         stream: Config.apiStream,
         onProgress: (data) => {

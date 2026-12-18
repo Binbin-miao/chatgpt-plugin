@@ -65,9 +65,11 @@ function wait(delayMs, signal) {
 }
 
 export async function fetchWithConnectionRetry(fetchFn, url, options = {}, retryOptions = {}) {
+  // 连接类错误后最多等 5 秒就重试，3 次最多叠加 15 秒。
+  // 原 delayMs = 60_000 会在主通道连接类失败时叠出 3 分钟，和单次请求超时一起把等待拉到分钟级。
   const {
     maxRetries = 3,
-    delayMs = 60_000,
+    delayMs = 5_000,
     onRetry
   } = retryOptions
 
