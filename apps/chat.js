@@ -404,7 +404,7 @@ function failedReplyRecallSeconds(config, e) {
  * @param {string} name 当前配置的第一人称名字
  * @returns {boolean}
  */
-export function isFirstPersonCall(e, name) {
+export const isFirstPersonCall = (e, name) => {
   const rawAliases = Config.groupTriggerAliases
   const configAliases = normalizeBotAliases({ aliases: rawAliases })
   // G6 群触发收紧（默认关）：@了别人且没叫 bot 名字/别名时不触发
@@ -446,7 +446,7 @@ function cloneEventWith(e, overrides = {}, markers = {}) {
  * @param {{ perMessageMax?: number, totalMax?: number }} [options]
  * @returns {string}
  */
-export function mergeDebouncedTexts(texts, { perMessageMax = 400, totalMax = 1000 } = {}) {
+export const mergeDebouncedTexts = (texts, { perMessageMax = 400, totalMax = 1000 } = {}) => {
   const parts = []
   for (const raw of Array.isArray(texts) ? texts : []) {
     const text = String(raw ?? '').trim()
@@ -588,7 +588,7 @@ function requeueQueuedMessages(scope, items, e, prompt, at) {
  * @param {{ userId?: string, nickname?: string }} [lastUser] 最后一条排队消息的身份
  * @returns {object}
  */
-export function buildQueuedEvent(e, mergedText, lastUser = {}) {
+export const buildQueuedEvent = (e, mergedText, lastUser = {}) => {
   const text = String(mergedText ?? '').trim()
   const overrides = {
     msg: text,

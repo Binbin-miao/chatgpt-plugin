@@ -134,7 +134,7 @@ async function readSourceEvidence(redis, memoryIds, userId) {
  * @param {{ apply?: boolean }} [options] apply=false 只预览（不写）；true 才写入
  * @returns {Promise<string>} 回复文本
  */
-export async function runCrossGroupPromotion(e, { apply = false } = {}) {
+export const runCrossGroupPromotion = async (e, { apply = false } = {}) => {
   const userId = String(e?.user_id ?? e?.sender?.user_id ?? '')
   if (!userId) return '无法确定你的用户 ID，已取消。'
   const groupIds = candidateGroupIds(e)
