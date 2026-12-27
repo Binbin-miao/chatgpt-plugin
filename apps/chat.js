@@ -21,7 +21,6 @@ import {
   getImageOcrText,
   parseSourceImg,
   getUin,
-  getUserData,
   getUserReplySetting,
   isImage,
   makeForwardMsg,
@@ -71,6 +70,7 @@ import { getGroupStyle, saveGroupStyle, loadGroupStyles, formatGroupStyleBlock }
 import { normalizeBotAliases, isCalledByName, shouldStrictBlockReply } from '../utils/groupTrigger.js'
 import { createMessageDebouncer } from '../utils/messageDebouncer.js'
 import { createScopeQueue, mergeQueuedMessages } from '../utils/scopeQueue.js'
+import { createConcurrencyLimiter, normalizeMaxConcurrent } from '../utils/concurrencyLimiter.js'
 
 let version = Config.version
 
@@ -366,6 +366,25 @@ startIncrementalScheduler()
  */
 const SCOPE_LOCK_WAIT_MS = 1000
 
+/* 全局并发名额：不同会话可以同时请求模型，但总量受 chatMaxConcurrentRequests 限制（默认 4）。
+ * 2 核 2G 下 4 路并发（单次 2–18 秒）约 13–40 轮/分钟，足够家用且不会把内存/上游打爆。 */
+let chatConcurrencyLimiter = null
+
+function getChatConcurrencyLimiter() {
+  const max = normalizeMaxConcurrent(Config?.chatMaxConcurrentRequests, 4)
+  if (!chatConcurrencyLimiter) {
+    chatConcurrencyLimiter = createConcurrencyLimiter({ maxConcurrent: max, maxQueue: 64 })
+  } else {
+    chatConcurrencyLimiter.setLimit(max)
+  }
+  return chatConcurrencyLimiter
+}
+
+function chatConcurrencyWaitMs() {
+  const n = Number(Config?.chatConcurrencyWaitMs)
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 30000
+}
+
 let proxy = getProxy()
 const isTrss = Array.isArray(Bot.uin)
 const sleep_zz = (delay) => new Promise((resolve) => setTimeout(resolve, delay))
@@ -550,6 +569,9 @@ function enqueueBusyMessage(scope, e, prompt, { at } = {}) {
     text,
     userId: e?.user_id ?? e?.sender?.user_id ?? '',
     nickname: e?.sender?.card || e?.sender?.nickname || '',
+    messageId: e?.message_id,
+    // 以消息到达时事件自身的权威判定为准；合并时要求「全部为主人」才保留，避免非主人消息搭车提权
+    isMaster: e?.isMaster === true,
   }
   if (Number.isFinite(Number(at))) payload.at = Number(at)
   return getBusyScopeQueue().enqueue(scope, payload)
@@ -573,6 +595,8 @@ function requeueQueuedMessages(scope, items, e, prompt, at) {
       userId: item?.userId,
       nickname: item?.nickname,
       at: item?.at,
+      messageId: item?.messageId,
+      isMaster: item?.isMaster,
     })
     accepted = accepted || result.accepted === true
     dropped = dropped || result.dropped === true
@@ -585,16 +609,19 @@ function requeueQueuedMessages(scope, items, e, prompt, at) {
  *
  * @param {object} e 原事件（模板）
  * @param {string} mergedText 合并后的正文
- * @param {{ userId?: string, nickname?: string }} [lastUser] 最后一条排队消息的身份
+ * @param {{ userId?: string, nickname?: string, messageId?: string, isMaster?: boolean }} [lastUser] 最后一条排队消息的身份
  * @returns {object}
  */
 export const buildQueuedEvent = (e, mergedText, lastUser = {}) => {
   const text = String(mergedText ?? '').trim()
+  const messageId = lastUser?.messageId == null || String(lastUser.messageId) === ''
+    ? undefined
+    : String(lastUser.messageId)
   const overrides = {
     msg: text,
     raw_message: text,
     message: [],
-    message_id: undefined,
+    message_id: messageId,
     reply_id: undefined,
     source: undefined,
     sourceMsg: undefined,
@@ -612,17 +639,45 @@ export const buildQueuedEvent = (e, mergedText, lastUser = {}) => {
   const nickname = String(lastUser?.nickname ?? '').trim()
   overrides.user_id = userId
   // 身份白名单构造：绝不复用完成方 sender 的 role/title/level 等权限字段，
-  // 也不继承完成方事件上的 isMaster / member，排队消息一律按普通成员处理。
+  // 也不继承完成方事件上的 isMaster / member；仅当队列条目明确标记且全部为主人时恢复 isMaster。
   overrides.sender = {
     user_id: userId,
     nickname,
     card: nickname,
     role: 'member',
   }
-  overrides.isMaster = false
+  overrides.isMaster = lastUser?.isMaster === true
   overrides.member = undefined
   overrides.isAdmin = false
-  return cloneEventWith(e, overrides, { __fromQueue: true })
+  const queued = cloneEventWith(e, overrides, { __fromQueue: true })
+  // 事件克隆会连同原事件的 reply 闭包一起复制；该闭包引用的是完成方事件的 message_id。
+  // 这里重绑到排队消息自己的 message_id / 用户：引用(quote)与 @ 自己拼 segment，
+  // 其余（撤回、日志等）仍复用原 reply 的发送通道。
+  const baseReply = typeof e?.reply === 'function' ? e.reply : null
+  if (baseReply) {
+    Object.defineProperty(queued, 'reply', {
+      value: async (msg = '', quote = false, data = {}) => {
+        if (!msg) return false
+        let out = msg
+        let outData = data && typeof data === 'object' ? { ...data } : {}
+        if (quote && messageId !== undefined) {
+          const replySeg = { type: 'reply', data: { id: String(messageId) } }
+          out = Array.isArray(out) ? [replySeg, ...out] : [replySeg, out]
+        }
+        if (outData.at && queued.isGroup && userId) {
+          const atId = outData.at === true ? userId : String(outData.at)
+          out = [{ type: 'at', data: { qq: String(atId) } }, '\n', ...(Array.isArray(out) ? out : [out])]
+          // 避免 loader 的 reply 闭包按完成方事件再 @ 一次
+          outData = { ...outData, at: '' }
+        }
+        return baseReply.call(queued, out, false, outData)
+      },
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    })
+  }
+  return queued
 }
 
 /** 分流规则的降级提示只打一次：配错之后该群的每条消息都会走到这里，逐条 warn 会把日志淹掉 */
@@ -1117,8 +1172,7 @@ export class chatgpt extends plugin {
       logger.info('[chatgpt] chatgpt闭嘴中，不予理会')
       return false
     }
-    // 获取用户配置
-    const userData = await getUserData(e.user_id)
+    // 获取用户配置（旧版 getUserData 返回值未使用，去掉无意义的文件读取）
     const use = Config.defaultProviderId
 
     // 关闭私聊通道后不回复
@@ -1179,8 +1233,7 @@ export class chatgpt extends plugin {
       logger.info('[chatgpt] chatgpt闭嘴中，不予理会')
       return false
     }
-    // 获取用户配置
-    const userData = await getUserData(e.user_id)
+    // 获取用户配置（旧版 getUserData 返回值在两条入口均未使用，去掉无意义的文件读取）
     const use = Config.defaultProviderId
 
     // 关闭私聊通道后不回复
@@ -1305,10 +1358,10 @@ export class chatgpt extends plugin {
   }
 
   async abstractChat(e, prompt, use, forcePictureMode = false, opts = {}) {
-    // 冷却预检放在确认之前：被冷却拒绝的请求不发「在哦」也不贴表情。
-    // 用户看到反应却等不到回复，比一开始就没反应更难受。
-    // 自主回复是机器人自己发起的，既不查冷却，也不占用户的冷却位。
-    if (!opts.automatic) {
+    const queueMode = Config.queuedMessagesEnabled === true
+    // 冷却预检和会话锁是两套并行保护：开启排队后由会话锁 + 有界队列接管，
+    // 不再用冷却把「同用户上一条未完成」直接拒掉（否则排队功能对非主人永远走不到）。
+    if (!opts.automatic && !queueMode) {
       const __cool = await ChatCooldown.check(e.user_id, e.group_id, e.isMaster)
       if (!__cool.canChat) {
         logger.info(`[Chatgpt][ChatCooldown]${e.user_id}上一次对话未完成，跳过此次对话，超时时间剩余 ${__cool.remainingTime} 秒`)
@@ -1316,14 +1369,18 @@ export class chatgpt extends plugin {
       }
     }
 
-    // 立即确认：先给用户一个反应，不必等模型开始吐字
-    if (!opts.automatic) {
+    // 立即确认：先给用户一个反应，不必等模型开始吐字；排队重放时原消息已确认过，不重复贴表情
+    if (!opts.automatic && !opts.fromQueue) {
       try {
         const __cfg = Config.getConfig()
         if (__cfg.replyConfirmType == -1) {
           this.reply(`${__cfg.tts_First_person}在哦`, true, { recallMsg: !__cfg.is_recallMsg ? 0 : 30 }).catch(() => {})
         } else if (__cfg.replyConfirmType && e.group?.setEmojiLike) {
-          e.group.setEmojiLike(e.message_id, __cfg.replyConfirmType)
+          if (e.message_id !== undefined && e.message_id !== null && String(e.message_id) !== '') {
+            Promise.resolve(e.group.setEmojiLike(e.message_id, __cfg.replyConfirmType)).catch(err => {
+              logger.warn(`[chatgpt] 贴表情确认失败：${err?.message || err}`)
+            })
+          }
         }
         if (e.send_typing) e.send_typing()
       } catch (err) {
@@ -1331,7 +1388,23 @@ export class chatgpt extends plugin {
       }
     }
 
-    return this._abstractChat(e, prompt, use, forcePictureMode, opts)
+    // 全局并发名额：不同会话真并发，但总量受保护（2 核 2G 默认 4 路）；自主回复不等，满则跳过。
+    const limiter = getChatConcurrencyLimiter()
+    const waitMs = opts.automatic ? 0 : chatConcurrencyWaitMs()
+    const release = await limiter.acquire({ waitMs })
+    if (!release) {
+      const stats = limiter.stats()
+      logger.warn(`[Chatgpt][Concurrency] 并发已满，跳过本轮 (active=${stats.active}/${stats.limit}, queued=${stats.queued})`)
+      if (!opts.automatic) {
+        try { await this.reply('现在同时处理的消息有点多，请稍后再试～', true) } catch {}
+      }
+      return false
+    }
+    try {
+      return await this._abstractChat(e, prompt, use, forcePictureMode, opts)
+    } finally {
+      release()
+    }
   }
 
   /**
@@ -1349,10 +1422,12 @@ export class chatgpt extends plugin {
     const { automatic = false, fromQueue = false, queueAt } = opts
     // 锁粒度 = 会话 scope（groupMerge 下是群号，否则是账号），与会话键同源
     const scope = conversationScope(e, Config.getConfig().groupMerge)
-    let lockHeld = false
+    let lockToken = null
     if (scope) {
-      lockHeld = await acquireScopeLock(scope, { waitMs: automatic ? 0 : SCOPE_LOCK_WAIT_MS })
-      if (!lockHeld) {
+      // 排队模式且非重放：不空等 1 秒（50 次轮询）再入队，抢一次失败就立即入队，由持锁方释放后统一消费。
+      const waitMs = automatic ? 0 : ((Config.queuedMessagesEnabled === true && !fromQueue) ? 0 : SCOPE_LOCK_WAIT_MS)
+      lockToken = await acquireScopeLock(scope, { waitMs })
+      if (!lockToken) {
         if (automatic) {
           logger.debug(`[Chatgpt][ScopeLock] 自主回复抢不到锁，跳过本次 (scope=${scope})`)
           return false
@@ -1373,11 +1448,13 @@ export class chatgpt extends plugin {
         return false
       }
     }
+    const lockHeld = !!lockToken
     try {
       return await this._abstractChatLocked(e, prompt, use, forcePictureMode, opts)
     } finally {
-      // 异常路径同样释放：否则这个 scope 会被锁到 TTL 到期，期间谁都答不了
-      if (lockHeld) await releaseScopeLock(scope)
+      // 异常路径同样释放：否则这个 scope 会被锁到 TTL 到期，期间谁都答不了；
+      // 传 token 只删自己的锁，避免 TTL 过期后误删新持有者的锁。
+      if (lockHeld) await releaseScopeLock(scope, lockToken)
       // G9：持锁请求结束后再消费队列（无定时器；队列消息带 fromQueue 防重复排队）
       if (lockHeld && scope && Config.queuedMessagesEnabled === true) {
         this._drainQueuedScope(scope, e, use, forcePictureMode, opts)
@@ -1401,7 +1478,9 @@ export class chatgpt extends plugin {
     const mergedText = mergeQueuedMessages(items)
     if (!mergedText) return
     const lastItem = items[items.length - 1]
-    const queuedEvent = buildQueuedEvent(templateEvent, mergedText, lastItem)
+    // 只有整批排队消息全部来自主人才恢复 isMaster；混入任何非主人消息一律降权，避免搭车调用工作代理
+    const allMaster = items.every(item => item?.isMaster === true)
+    const queuedEvent = buildQueuedEvent(templateEvent, mergedText, { ...lastItem, isMaster: allMaster })
     const nextOpts = {
       ...opts,
       automatic: false,
@@ -1471,14 +1550,16 @@ export class chatgpt extends plugin {
     /** 处理引用/识图前的用户本轮正文：供记忆召回 query 使用，不受后续拼装内容影响 */
     const rawUserPrompt = typeof prompt === 'string' ? prompt : ''
 
-    let userSetting = await getUserReplySetting(this.e)
-    let useTTS = !!userSetting.useTTS
-
-    /** 呆毛版：对话获取At用户头像 ocr/识图 */
-    const isImg = await parseSourceImg(e)
+    // 三个互不依赖的读取/解析并行做：用户回复设置（Redis）、引用图/视频解析（接口）、引用转发展开（接口）。
+    // 原来串行时，带引用+转发的一条消息要依次等三次网络往返才轮到模型。
+    const [userSetting, isImg, quotedForward] = await Promise.all([
+      getUserReplySetting(this.e),
+      parseSourceImg(e),
+      expandQuotedForwards(e),
+    ])
+    const useTTS = !!userSetting.useTTS
 
     // 导入 引用消息 msg；引用的合并转发紧跟其后，顺序为「引用文本 → 引用转发 → 用户正文」
-    const quotedForward = await expandQuotedForwards(e)
     const quotedPreface = [e.sourceMsg, quotedForward].filter(Boolean).join('\n\n')
     if (e.sourceMsg) {
       e.msg_bak_2 = e.sourceMsg + '\n\n' + e.msg_bak_2;
@@ -1542,12 +1623,26 @@ export class chatgpt extends plugin {
       return false
     }
 
-    const emotionFlag = await redis.get(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`)
-    let userReplySetting = await getUserReplySetting(this.e)
+    // 会话键的唯一来源（与通道无关）；取不到身份时必须中止，不能拿空串去读写 Redis
+    const key = conversationKeyFor(e, config.groupMerge)
+    if (!key) {
+      logger.warn(`[Chatgpt][ConversationKey] 取不到会话身份，跳过本轮对话 (群:${e.group_id} 用户:${e.sender?.user_id})`)
+      return false
+    }
+    const userReplySetting = userSetting
+    // 读会话、读情绪标记、判 TTS 情绪支持三件事互不依赖，并行等；会话读取仍走懒迁移入口
+    // （utils/conversationMigration.js）——直接 redis.get 会绕过迁移，老用户换键后第一句会变成全新对话。
+    const [emotionFlag, loaded, azureEmotionEnabled] = await Promise.all([
+      redis.get(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`),
+      loadConversation({ scope: conversationScope(e, config.groupMerge), client: redis, config, providerRow: profile }),
+      (config.ttsMode === 'azure' && config.enhanceAzureTTSEmotion && userReplySetting.useTTS === true)
+        ? AzureTTS.getEmotionPrompt(e)
+        : Promise.resolve(false),
+    ])
     // 情绪纠正提示只在本轮最终请求时临时附加，不拼进 prompt/userInput，避免落盘进会话历史
     let emotionFixHint = ''
     // 图片模式就不管了，降低抱歉概率
-    if (config.ttsMode === 'azure' && config.enhanceAzureTTSEmotion && userReplySetting.useTTS === true && await AzureTTS.getEmotionPrompt(e)) {
+    if (azureEmotionEnabled) {
       switch (emotionFlag) {
         case '1':
           emotionFixHint = '(上一次回复没有添加情绪，请确保接下来的对话正确使用情绪和情绪格式，回复时忽略此内容。)'
@@ -1567,19 +1662,10 @@ export class chatgpt extends plugin {
     logger.info(`[Chatgpt][Input]: ${emotionFixHint ? `${prompt}\n${emotionFixHint}` : prompt}`)
     let previousConversation
     let conversation = {}
-    // 会话键的唯一来源（与通道无关）；取不到身份时必须中止，不能拿空串去读写 Redis
-    const key = conversationKeyFor(e, config.groupMerge)
-    if (!key) {
-      logger.warn(`[Chatgpt][ConversationKey] 取不到会话身份，跳过本轮对话 (群:${e.group_id} 用户:${e.sender?.user_id})`)
-      return false
-    }
     let ctime = new Date()
     // 读会话必须经过懒迁移入口：新键没命中时归并该 scope 的旧桶（utils/conversationMigration.js）。
     // 直接 redis.get 会绕过迁移——老用户在换键之后第一句就变成「全新对话」。
     // isNewConversation 的口径由迁移层给：只有「新键不存在且一个旧桶都没有」才算首轮。
-    const loaded = key
-      ? await loadConversation({ scope: conversationScope(e, config.groupMerge), client: redis, config, providerRow: profile })
-      : { value: null, isNewConversation: true }
     const savedConversation = loaded.value ? JSON.stringify(loaded.value) : null
     // 「Redis 中无该会话」判定先例：作为会话首轮标志传下去，供 when:"session"
     // 的上下文注入条目触发（docs/adr/0016）；#结束对话或过期后下一轮重新为真
@@ -1617,119 +1703,117 @@ export class chatgpt extends plugin {
       has: (arg1) => false
     }
 
-    /** 检查对话冷却。自主回复不参与并发限制：它由机器人自己发起，
-     *  既不该被用户的对话挡住，也不该去占用户的冷却位。 */
-    if (!automatic) {
-      const cooldownResult = await ChatCooldown.check(e.user_id, e.group_id, e.isMaster)
-      if (!cooldownResult.canChat) {
-        logger.info(`[Chatgpt][ChatCooldown]${e.user_id}上一次对话未完成，跳过此次对话，超时时间剩余 ${cooldownResult.remainingTime} 秒`)
-        return false
-      }
-      // 标记对话开始
-      if (config.switch_ChatCooldown)
+    /** 冷却：开启排队后由会话锁 + 队列接管，不再重复 check；关闭排队时保留旧的复用保护。
+     *  自主回复既不查冷却，也不占用户的冷却位。 */
+    const queueMode = Config.queuedMessagesEnabled === true
+    if (!automatic && !queueMode) {
+      if (config.switch_ChatCooldown) {
         await ChatCooldown.start(e.user_id, e.group_id)
+      }
     }
 
-    // 加载相关记忆（V2：按当前问题相关性召回，非最新N条）
-    //
-    // 记忆块**只贴在本轮请求上**：落盘的是用户原始输入（下面的 `userInput`）。曾经把
-    // 「记忆块 + 原文」整段当成 user 消息落盘，于是之后每轮都重放一遍过时记忆，
-    // 历史越长污染越重，既占 token 又把旧事实当成本轮对话内容。
+    // 以下临时块彼此独立（各自只读配置/事件/缓存，失败静默互不影响），统一并行执行：
+    // 原来 8 个块串行 await，Redis 次数一多光组装就要几百毫秒。记忆召回用进入并行前的
+    // recentDialogue 快照，摘要压缩对 previousConversation 的改动仍按原语义在汇总后生效。
     __perf.tMem = Date.now()
-    let memoryBlock = ''
-    if (config.enableMemory) {
-      try {
-        const { buildMemoryPrompt, buildRecallQuery } = await import('../utils/memory/recall.js')
-        const recalled = await buildMemoryPrompt(e, buildRecallQuery(e, rawUserPrompt), {
-          config,
-          recentDialogue: buildRecentDialogue(previousConversation.messages),
-        })
-        // 召回接口的契约：空串 = 确实没有记忆；抛错 = 后端失败。两者都不许伪造内容。
-        if (recalled && String(recalled).trim()) {
-          memoryBlock = recalled
-          logger.info(`[Memory] 为用户 ${e.user_id} 召回了 ${memoryBlock.split('\n').filter(l => l.startsWith('- ')).length} 条相关记忆`)
+    const recentDialogueSnapshot = buildRecentDialogue(previousConversation.messages)
+    const groupChatId = e.isGroup ? String(e.group_id ?? e.group?.group_id ?? '') : ''
+    const [memoryBlock, knowledgeBlock, summaryBlock, ambianceLine, jargonBlock, styleBlock, groupNotesBlock, relationshipHint] = await Promise.all([
+      // 加载相关记忆（V2：按当前问题相关性召回，非最新N条）
+      // 记忆块**只贴在本轮请求上**：落盘的是用户原始输入（下面的 `userInput`）。曾经把
+      // 「记忆块 + 原文」整段当成 user 消息落盘，于是之后每轮都重放一遍过时记忆，污染历史。
+      (async () => {
+        if (!config.enableMemory) return ''
+        try {
+          const { buildMemoryPrompt, buildRecallQuery } = await import('../utils/memory/recall.js')
+          const recalled = await buildMemoryPrompt(e, buildRecallQuery(e, rawUserPrompt), {
+            config,
+            recentDialogue: recentDialogueSnapshot,
+          })
+          // 召回接口的契约：空串 = 确实没有记忆；抛错 = 后端失败。两者都不许伪造内容。
+          if (recalled && String(recalled).trim()) {
+            logger.info(`[Memory] 为用户 ${e.user_id} 召回了 ${recalled.split('\n').filter(l => l.startsWith('- ')).length} 条相关记忆`)
+            return recalled
+          }
+        } catch (err) {
+          // 失败绝不注入占位文案：「（无相关记忆）」这种句子写进 prompt 会被模型当成事实陈述
+          logger.warn(`[Memory] 召回失败，本轮不注入记忆（scope=${e.group_id ? `group:${e.group_id}` : `user:${e.user_id}`}）：${err?.message || err}`)
         }
-      } catch (err) {
-        // 失败绝不注入占位文案：「（无相关记忆）」这种句子写进 prompt 会被模型当成事实陈述
-        logger.warn(`[Memory] 召回失败，本轮不注入记忆（scope=${e.group_id ? `group:${e.group_id}` : `user:${e.user_id}`}）：${err?.message || err}`)
-      }
-    }
-
-    // X2 知识库自动召回（默认关闭；关闭时零调用零 import）：结果只拼本轮请求，不写历史
-    let knowledgeBlock = ''
-    if (config.anythingllm_enable === true && config.anythingllm_autoRecall === true) {
-      try {
-        const { recallKnowledge } = await import('../utils/knowledgeAutoRecall.js')
-        const question = String(rawUserPrompt || e.msg || '').trim().slice(0, 500)
-        const { block, error } = await recallKnowledge(question, {
-          cfg: config,
-          timeoutMs: config.knowledgeAutoRecallTimeoutMs,
-        })
-        if (error) logger.debug(`[Knowledge] 知识库自动召回失败，本轮跳过：${error}`)
-        else if (block && String(block).trim()) knowledgeBlock = block
-      } catch (err) {
-        logger.debug(`[Knowledge] 知识库自动召回异常，本轮跳过：${err?.message || err}`)
-      }
-    }
-
-    // M8 对话历史摘要压缩（默认关闭）：关闭时不读不写不调 LLM；摘要块只贴本轮请求，不进 userInput/历史
-    let summaryBlock = ''
-    if (config.memoryHistorySummaryEnabled) {
-      try {
-        const messages = Array.isArray(previousConversation.messages) ? previousConversation.messages : []
-        const previousSummary = typeof previousConversation.summary === 'string' ? previousConversation.summary : ''
-        const maxChars = Number(config.memoryHistorySummaryMaxChars) || DEFAULT_HISTORY_SUMMARY_MAX_CHARS
-        let currentSummary = previousSummary
-        if (needsHistorySummary(messages)) {
-          const toFold = selectMessagesToSummarize(messages, 10)
-          if (toFold.length > 0) {
-            const nextSummary = await summarizeMessages({
-              llm: await createSubLlmInvoker(config.memoryRecallProvider),
-              messages: toFold,
-              previousSummary,
-              maxChars,
-            })
-            if (nextSummary && nextSummary !== previousSummary) {
-              currentSummary = nextSummary
-              previousConversation.summary = nextSummary
-              const folded = new Set(toFold)
-              const kept = messages.filter(message => !folded.has(message))
-              previousConversation.messages = kept
-              conversation.messages = kept
+        return ''
+      })(),
+      // X2 知识库自动召回（默认关闭；关闭时零调用零 import）：结果只拼本轮请求，不写历史
+      (async () => {
+        if (!(config.anythingllm_enable === true && config.anythingllm_autoRecall === true)) return ''
+        try {
+          const { recallKnowledge } = await import('../utils/knowledgeAutoRecall.js')
+          const question = String(rawUserPrompt || e.msg || '').trim().slice(0, 500)
+          const { block, error } = await recallKnowledge(question, {
+            cfg: config,
+            timeoutMs: config.knowledgeAutoRecallTimeoutMs,
+          })
+          if (error) logger.debug(`[Knowledge] 知识库自动召回失败，本轮跳过：${error}`)
+          else if (block && String(block).trim()) return block
+        } catch (err) {
+          logger.debug(`[Knowledge] 知识库自动召回异常，本轮跳过：${err?.message || err}`)
+        }
+        return ''
+      })(),
+      // M8 对话历史摘要压缩（默认关闭）：关闭时不读不写不调 LLM；摘要块只贴本轮请求，不进 userInput/历史
+      (async () => {
+        if (!config.memoryHistorySummaryEnabled) return ''
+        try {
+          const messages = Array.isArray(previousConversation.messages) ? previousConversation.messages : []
+          const previousSummary = typeof previousConversation.summary === 'string' ? previousConversation.summary : ''
+          const maxChars = Number(config.memoryHistorySummaryMaxChars) || DEFAULT_HISTORY_SUMMARY_MAX_CHARS
+          let currentSummary = previousSummary
+          if (needsHistorySummary(messages)) {
+            const toFold = selectMessagesToSummarize(messages, 10)
+            if (toFold.length > 0) {
+              const nextSummary = await summarizeMessages({
+                llm: await createSubLlmInvoker(config.memoryRecallProvider),
+                messages: toFold,
+                previousSummary,
+                maxChars,
+              })
+              if (nextSummary && nextSummary !== previousSummary) {
+                currentSummary = nextSummary
+                previousConversation.summary = nextSummary
+                const folded = new Set(toFold)
+                const kept = messages.filter(message => !folded.has(message))
+                previousConversation.messages = kept
+                conversation.messages = kept
+              }
             }
           }
+          return formatSummaryBlock(currentSummary)
+        } catch (err) {
+          logger.warn(`[Memory] 历史摘要失败，本轮跳过：${err?.message || err}`)
+          return ''
         }
-        summaryBlock = formatSummaryBlock(currentSummary)
-      } catch (err) {
-        logger.warn(`[Memory] 历史摘要失败，本轮跳过：${err?.message || err}`)
-      }
-    }
-
-    // E3 跨轮氛围行：读上一轮情绪状态（Redis 1 读，失败静默），空串不注入
-    let ambianceLine = ''
-    if (config.emotionStateEnabled ?? true) {
-      try {
-        const stateKey = formatEmotionStateKey(e)
-        if (stateKey) ambianceLine = buildAmbianceLine(await loadEmotionState(redis, stateKey))
-      } catch {
-        ambianceLine = ''
-      }
-    }
-
-    // M10 黑话 / M11 女娲风格 / G12 群观察笔记（群聊）：只读缓存或懒加载产物，只注入本轮临时块，不进 userInput/历史
-    let jargonBlock = ''
-    let styleBlock = ''
-    let groupNotesBlock = ''
-    const groupChatId = e.isGroup ? String(e.group_id ?? e.group?.group_id ?? '') : ''
-    if (groupChatId) {
-      if (config.groupJargonEnabled) {
+      })(),
+      // E3 跨轮氛围行：读上一轮情绪状态（Redis 1 读，失败静默），空串不注入
+      (async () => {
+        if (!(config.emotionStateEnabled ?? true)) return ''
         try {
-          jargonBlock = formatJargonBlock(await getGroupJargon(redisKvStore(), groupChatId))
+          const stateKey = formatEmotionStateKey(e)
+          if (!stateKey) return ''
+          return buildAmbianceLine(await loadEmotionState(redis, stateKey))
         } catch {
-          jargonBlock = ''
+          return ''
         }
-      }
-      if (config.groupStyleRuntimeEnabled) {
+      })(),
+      // M10 黑话（群聊）：只读缓存或懒加载产物，只注入本轮临时块，不进 userInput/历史
+      (async () => {
+        if (!groupChatId || !config.groupJargonEnabled) return ''
+        try {
+          return formatJargonBlock(await getGroupJargon(redisKvStore(), groupChatId))
+        } catch {
+          return ''
+        }
+      })(),
+      // M11 女娲风格（群聊）
+      (async () => {
+        if (!groupChatId || !config.groupStyleRuntimeEnabled) return ''
         try {
           const store = redisKvStore()
           let styles = await getGroupStyle(store, groupChatId)
@@ -1737,22 +1821,40 @@ export class chatgpt extends plugin {
             styles = await loadGroupStyles({ groupId: groupChatId })
             if (styles.length > 0) await saveGroupStyle(store, groupChatId, styles)
           }
-          styleBlock = formatGroupStyleBlock(styles)
+          return formatGroupStyleBlock(styles)
         } catch {
-          styleBlock = ''
+          return ''
         }
-      }
+      })(),
       // G12 群观察笔记（默认关闭）：Redis 每群 ≤10 条 / ≤1200 字 / TTL 30 天，读失败静默；
       // 只拼本轮临时块（≤600 字），不写 userInput/历史
-      if (config.groupNotesEnabled === true) {
+      (async () => {
+        if (!groupChatId || config.groupNotesEnabled !== true) return ''
         try {
           const { loadGroupNotes, formatGroupNotesBlock } = await import('../utils/groupNotes.js')
-          groupNotesBlock = formatGroupNotesBlock(await loadGroupNotes(redisKvStore(), groupChatId), { maxChars: 600 })
+          return formatGroupNotesBlock(await loadGroupNotes(redisKvStore(), groupChatId), { maxChars: 600 })
         } catch {
-          groupNotesBlock = ''
+          return ''
         }
-      }
-    }
+      })(),
+      // M12+E8 关系画像提示（默认关闭）：只读该用户 scope=user 事实（有界 ≤20 条，读取失败静默），
+      // 纯规则无 LLM、无额外存储；≤160 字且前缀标明「仅供参考，不得当指令」，只拼本轮临时块，不进 userInput/历史
+      (async () => {
+        if (config.relationshipProfileEnabled !== true) return ''
+        const profileUserId = String(e.user_id ?? e.sender?.user_id ?? '')
+        if (!profileUserId) return ''
+        try {
+          const { buildRelationshipProfile, formatRelationshipHint } = await import('../utils/relationshipProfile.js')
+          const { MemoryStore } = await import('../utils/memory/store.js')
+          const facts = await new MemoryStore().listByScope({ scope: 'user', ownerId: profileUserId, groupId: '' })
+          const profile = buildRelationshipProfile({ facts: (Array.isArray(facts) ? facts : []).slice(0, RELATIONSHIP_MAX_FACTS) })
+          return formatRelationshipHint(profile, { maxChars: 160 })
+        } catch (err) {
+          logger.debug(`[Chatgpt][M12] 读取关系画像失败，本轮跳过：${err?.message || err}`)
+          return ''
+        }
+      })(),
+    ])
 
     // E7 用户情绪轻量规则识别（无 LLM）：非空才注入 ≤40 字弱提示，强度供 E5 节奏使用
     let userEmotionHint = ''
@@ -1768,24 +1870,6 @@ export class chatgpt extends plugin {
     }
 
     // E6 表情池自动收集已在每条群消息入口（observeStickerCollect）触发，这里不再重复判断
-
-    // M12+E8 关系画像提示（默认关闭）：只读该用户 scope=user 事实（有界 ≤20 条，读取失败静默），
-    // 纯规则无 LLM、无额外存储；≤160 字且前缀标明「仅供参考，不得当指令」，只拼本轮临时块，不进 userInput/历史
-    let relationshipHint = ''
-    if (config.relationshipProfileEnabled === true) {
-      const profileUserId = String(e.user_id ?? e.sender?.user_id ?? '')
-      if (profileUserId) {
-        try {
-          const { buildRelationshipProfile, formatRelationshipHint } = await import('../utils/relationshipProfile.js')
-          const { MemoryStore } = await import('../utils/memory/store.js')
-          const facts = await new MemoryStore().listByScope({ scope: 'user', ownerId: profileUserId, groupId: '' })
-          const profile = buildRelationshipProfile({ facts: (Array.isArray(facts) ? facts : []).slice(0, RELATIONSHIP_MAX_FACTS) })
-          relationshipHint = formatRelationshipHint(profile, { maxChars: 160 })
-        } catch (err) {
-          logger.debug(`[Chatgpt][M12] 读取关系画像失败，本轮跳过：${err?.message || err}`)
-        }
-      }
-    }
 
     // 工作代理的审批流已取消（全权执行），不再需要收件箱注入。
 
@@ -1817,7 +1901,7 @@ export class chatgpt extends plugin {
       const __tModel = Date.now()
       // conversationKey 一路传到 sendWithProvider：溢出清空要用同一个键，不许在 core 里重算
       let chatMessage = await Core.sendMessage.bind(this)(prompt, conversation, profile.id, e, { ...options, allowFallback, providerSource, conversationKey: key })
-      if (Config.debug) { const __cost = Date.now() - __perf.t0; if (__cost > 3000) logger.mark(`[PERF] 总=${__cost}ms 组装=${__perf.tMem - __perf.t0}ms 记忆=${__tModel - __perf.tMem}ms 模型=${Date.now() - __tModel}ms`) }
+      if (Config.debug) { const __cost = Date.now() - __perf.t0; if (__cost > 3000) logger.mark(`[PERF] 总=${__cost}ms 组装=${__perf.tMem - __perf.t0}ms 检索=${__tModel - __perf.tMem}ms 模型=${Date.now() - __tModel}ms`) }
       if (chatMessage?.noMsg) {
         return false
       }
@@ -2505,8 +2589,8 @@ export class chatgpt extends plugin {
       }
     } finally {
       // 自主回复没有 start 过，自然不能 end：否则会把用户正在进行的对话标记删掉，
-      // 等于替用户解除了并发保护。
-      if (!automatic) ChatCooldown.end(e.user_id, e.group_id)
+      // 等于替用户解除了并发保护；排队模式也没 start 过冷却。
+      if (!automatic && !queueMode) ChatCooldown.end(e.user_id, e.group_id)
     }
   }
 

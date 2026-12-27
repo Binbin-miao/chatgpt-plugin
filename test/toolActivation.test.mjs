@@ -21,7 +21,9 @@ import {
   toolActivationKey,
   ToolActivationStore,
   TOOL_ACTIVATION_MAX_SESSIONS,
-  TOOL_ACTIVATION_TTL_MS
+  TOOL_ACTIVATION_TTL_MS,
+  ToolActivateTool,
+  clearToolActivation,
 } from '../utils/toolActivation.js'
 
 test('分组：按工具类名归类，漏登记的落到 other（不会被静默藏起来）', () => {
@@ -144,4 +146,20 @@ test('清理只在访问时发生，不建定时器；状态可整表清空', ()
   store.clear()
   assert.equal(store.sessions.size, 0)
   assert.deepEqual(store.active('a', 1000), [])
+})
+
+test('ToolActivateTool：激活后明确告知「本轮清单固定、下一轮才可用」，避免模型谎称已执行', async () => {
+  const tool = new ToolActivateTool()
+  assert.match(tool.description, /下一轮/)
+  assert.match(tool.description, /本轮无法变更清单/)
+
+  const okText = await tool.func({ group: 'media' }, { self_id: '999', group_id: '100' })
+  assert.match(okText, /已激活工具组 media/)
+  assert.match(okText, /本轮无法调用该组工具/)
+  assert.match(okText, /下一轮/)
+  assert.match(okText, /不要声称正在执行/)
+
+  const badText = await tool.func({ group: 'ops' }, { self_id: '999', group_id: '100' })
+  assert.match(badText, /未激活/)
+  clearToolActivation()
 })

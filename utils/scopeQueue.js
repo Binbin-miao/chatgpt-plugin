@@ -4,15 +4,17 @@
  * 资源与上限（R1/R2）：
  * - 每 scope 最多 maxPerScope 条（默认 5），满则丢弃最旧一条并在返回值里标记 dropped；
  * - 全局最多 maxScopes 个 scope（默认 200），超限先清过期再淘汰最旧 scope（按创建时间）；
- * - 每条消息 TTL ttlMs（默认 60s），入队/出队时懒清理；
+ * - 每条消息 TTL ttlMs（默认 300s，需覆盖一轮长任务/工作代理的耗时，避免排队消息在等待中过期）；
  * - 正文入库前压成单行并截断到 maxTextLen（默认 800 字符），不保留原始全文副本；
+ * - 另存 messageId 与 isMaster 两个短字段：前者用于回复引用正确消息，后者用于按真实发送者恢复主人身份
+ *   （合并多条时由调用方按「是否全部为主人」决定，避免非主人消息混入后获得工作代理权限）。
  * - 最坏内存：200 × 5 × 800 字符（UTF-16 约 1.6KB）≈ 1.6MB + 对象开销，属偏上界，
  *   实际群聊量远低于此；如需更低可调小 maxScopes / maxPerScope / maxTextLen。
  */
 
 const DEFAULT_MAX_PER_SCOPE = 5
 const DEFAULT_MAX_SCOPES = 200
-const DEFAULT_TTL_MS = 60000
+const DEFAULT_TTL_MS = 300000
 const DEFAULT_MAX_TEXT_LEN = 800
 const DEFAULT_MERGE_MAX_CHARS = 1200
 
@@ -126,10 +128,10 @@ export function createScopeQueue({
    * 入队一条消息
    *
    * @param {string|number} scope 队列作用域（如会话键 / 群号）
-   * @param {{ text?: string, userId?: string|number, nickname?: string, at?: number }} payload
+   * @param {{ text?: string, userId?: string|number, nickname?: string, at?: number, messageId?: string|number, isMaster?: boolean }} payload
    * @returns {{ accepted: boolean, dropped: boolean }} dropped=true 表示因每 scope 上限丢弃了最旧一条
    */
-  function enqueue(scope, { text, userId, nickname, at } = {}) {
+  function enqueue(scope, { text, userId, nickname, at, messageId, isMaster } = {}) {
     const current = nowFn()
     const scopeKey = String(scope ?? '')
     const content = cleanLine(text, textLimit)
@@ -151,12 +153,16 @@ export function createScopeQueue({
       dropped = true
     }
     const atMs = Number.isFinite(Number(at)) ? Number(at) : current
-    entry.items.push({
+    const item = {
       text: content,
       userId: userId == null ? '' : String(userId),
       nickname: nickname == null ? '' : String(nickname),
       at: atMs
-    })
+    }
+    // 可选字段只在有值时写入，保持旧调用/旧测试的 drain 结构不变
+    if (messageId !== undefined && messageId !== null && String(messageId) !== '') item.messageId = String(messageId)
+    if (isMaster === true) item.isMaster = true
+    entry.items.push(item)
     return { accepted: true, dropped }
   }
 

@@ -24,7 +24,8 @@ export const WORK_AGENT_REQUEST_MAX_CHARS = 4000
 export const WORK_AGENT_MAIN_PROMPT = [
   '[工作代理] 当主人提出实际任务（服务器维护、文件处理、办公文档、写代码或脚本、查资料等）时，调用 work_agent 工具把需求完整交给工作代理执行，再把工具返回的结果转述给主人；日常聊天不要调用。',
   '- 不要自己声称执行了命令、改了文件或生成了文件；一切以 work_agent 的返回为准。',
-  '- 若 work_agent 返回需要补充信息，把问题原样转告主人。'
+  '- 若 work_agent 返回需要补充信息，把问题原样转告主人。',
+  '- 若 work_agent 返回 reachedMaxSteps=true，说明已达到单次步数上限、任务可能未全部完成：转述时要明确说明已完成的进度与可能未完成的部分，不要声称全部做完；可以告诉主人回复「继续」接着做。'
 ].join('\n')
 
 function clampSteps (value) {
@@ -189,6 +190,7 @@ export async function runWorkAgent ({ request, e, llm = null, executeTool = exec
         ok: false,
         reply: `工作代理调用模型失败：${redactSecrets(err?.message || String(err))}（已执行 ${steps} 步）`,
         steps,
+        reachedMaxSteps: false,
         provider: client.providerName,
         model: client.model
       }
@@ -202,6 +204,7 @@ export async function runWorkAgent ({ request, e, llm = null, executeTool = exec
           ok: false,
           reply: `工作代理连续多次输出格式错误，已停止（已执行 ${steps} 步）。`,
           steps,
+          reachedMaxSteps: false,
           provider: client.providerName,
           model: client.model
         }
@@ -216,6 +219,7 @@ export async function runWorkAgent ({ request, e, llm = null, executeTool = exec
         ok: true,
         reply: decision.final,
         steps,
+        reachedMaxSteps: false,
         provider: client.providerName,
         model: client.model
       }
@@ -240,7 +244,14 @@ export async function runWorkAgent ({ request, e, llm = null, executeTool = exec
       const text = typeof wrap === 'string' ? wrap : String(wrap?.text ?? '')
       const decision2 = parseAgentDecision(text)
       if (decision2.type === 'final') {
-        return { ok: true, reply: decision2.final, steps, provider: client.providerName, model: client.model }
+        return {
+          ok: true,
+          reply: decision2.final,
+          steps,
+          reachedMaxSteps: true,
+          provider: client.providerName,
+          model: client.model
+        }
       }
     } catch {}
   }
@@ -249,6 +260,7 @@ export async function runWorkAgent ({ request, e, llm = null, executeTool = exec
     ok: false,
     reply: `工作代理已执行 ${steps} 步但还没给出最终结果，可能任务较大；可以把需求拆小一点，或回复「继续」让我接着做。`,
     steps,
+    reachedMaxSteps: steps >= maxSteps,
     provider: client.providerName,
     model: client.model
   }

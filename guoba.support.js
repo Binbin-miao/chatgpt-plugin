@@ -2688,8 +2688,30 @@ export function supportGuoba() {
         {
           field: 'queuedMessagesEnabled',
           label: '会话忙时新消息排队',
-          bottomHelpMessage: '默认关闭。开启后同一会话正在回复时到达的新消息不再直接丢弃，而是暂存队列（每会话 ≤5 条、每条 ≤800 字、TTL 60 秒、最多 200 个会话，纯内存最坏约 1.6MB），当前这一轮释放会话锁后合并成一轮处理；不新增定时器',
+          bottomHelpMessage: '默认关闭。开启后同一会话正在回复时到达的新消息不再直接丢弃，而是暂存队列（每会话 ≤5 条、每条 ≤800 字、TTL 300 秒、最多 200 个会话，纯内存最坏约 1.6MB），当前这一轮释放会话锁后合并成一轮处理；不新增定时器',
           component: 'Switch'
+        },
+        {
+          field: 'chatMaxConcurrentRequests',
+          label: '全局并发请求上限（不同会话）',
+          bottomHelpMessage: '默认 4。不同会话（不同群/不同私聊，开启群合并时同群算一个会话）可同时请求模型，提升多群同时说话的吞吐；同一会话仍严格排队，不会并发写同一份历史。2 核 2G 建议 2–4；设为 1 即退回原串行行为。',
+          component: 'InputNumber',
+          componentProps: {
+            min: 1,
+            max: 16,
+            step: 1
+          }
+        },
+        {
+          field: 'chatConcurrencyWaitMs',
+          label: '并发已满时等待上限（毫秒）',
+          bottomHelpMessage: '默认 30000。正常对话抢不到并发名额时最多等这么久（期间排队合并），超时回一句「消息有点多，请稍后再试」并放弃本轮；群聊自主回复不等待、直接跳过。',
+          component: 'InputNumber',
+          componentProps: {
+            min: 0,
+            max: 120000,
+            step: 1000
+          }
         },
         {
           label: '语音转写与群聊增强（Batch 4，默认关闭）',

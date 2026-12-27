@@ -461,9 +461,15 @@ const defaultConfig = {
   messageDebounceMs: 0,
   // 引用消息补前一条上下文：默认关；开启后有 reply_id 时按原文存储读最近 1 条（≤120 字）。
   quoteContextPrevEnabled: false,
-  // 会话忙时新消息排队：默认关；开启后每 scope ≤5 条、TTL 60s、最多 200 会话，纯内存，
+  // 会话忙时新消息排队：默认关；开启后每 scope ≤5 条、TTL 300s、最多 200 会话，纯内存，
   // 最坏约 1.6MB，随下一位持锁者释放后处理一次。
   queuedMessagesEnabled: false,
+  // 全局并发（不同会话之间可同时请求模型）：默认 4 路；2 核 2G 下配合单次 2–18 秒响应约 13–40 轮/分钟。
+  // 同会话仍严格单飞（会话锁 + 排队合并），不会并发写同一份历史。1 = 退回原串行行为。
+  chatMaxConcurrentRequests: 4,
+  // 正常回复抢不到并发名额时的等待上限（毫秒）：默认 30s；超时回一句「消息有点多」并放弃本轮。
+  // 自主回复（群聊自发插话）不等待，抢不到直接跳过；排队消息重放同样最多等这么久以免被丢。
+  chatConcurrencyWaitMs: 30000,
   // AnythingLLM 自动召回：默认关；开启后每条触发消息最多 1 次外部 HTTP（超时 5000ms），
   // 结果只进本轮请求（≤1200 字），高资源。
   anythingllm_autoRecall: false,

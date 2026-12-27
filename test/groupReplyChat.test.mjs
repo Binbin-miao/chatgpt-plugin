@@ -1431,6 +1431,43 @@ test('G9 buildQueuedEvent 身份白名单：不继承完成方 role/title/level/
   assert.ok(!['owner', 'admin'].includes(noUser.sender.role))
 })
 
+test('G9 buildQueuedEvent：排队主人恢复 isMaster；回复引用/@ 绑定排队消息而非完成方消息', async () => {
+  const calls = []
+  const template = {
+    isGroup: true,
+    group_id: '100',
+    message_id: 'done-message-1',
+    isMaster: true,
+    user_id: '999',
+    sender: { user_id: '999', nickname: '管理员', role: 'owner' },
+    msg: '旧消息',
+    reply: async function (msg, quote, data) { calls.push({ self: this, msg, quote, data }); return true },
+  }
+  const queued = buildQueuedEvent(template, '合并正文', { userId: '123', nickname: '小明', messageId: '555', isMaster: true })
+  assert.equal(queued.isMaster, true, '全部主人排队时恢复主人身份')
+  assert.equal(queued.message_id, '555', '消息 id 指向最后一条排队消息')
+
+  await queued.reply('回复内容', true)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].self, queued, 'reply 的 this 指向排队事件')
+  assert.equal(calls[0].quote, false, '不让原闭包按完成方消息引用')
+  assert.deepEqual(calls[0].msg[0], { type: 'reply', data: { id: '555' } })
+  assert.equal(calls[0].msg[1], '回复内容')
+
+  // @ 重绑：data.at=true 时按排队用户 @，并清空 at 防原闭包按完成方事件再 @ 一次
+  await queued.reply('带at', false, { at: true })
+  assert.deepEqual(calls[1].msg[0], { type: 'at', data: { qq: '123' } })
+  assert.equal(calls[1].data.at, '')
+
+  // 混入非主人（_drainQueuedScope 传 allMaster=false）→ isMaster 必须降权
+  const mixed = buildQueuedEvent(template, '混合', { userId: '123', nickname: '小明', isMaster: false })
+  assert.equal(mixed.isMaster, false, '混入非主人时降权')
+  assert.equal(mixed.message_id, undefined, '无 messageId 时不伪造引用')
+  await mixed.reply('无引用回复', true)
+  assert.equal(calls[2].msg, '无引用回复', '没有排队消息 id 时原样发送')
+  assert.equal(calls[2].quote, false)
+})
+
 test('G9 重放时锁被他人拿走：已 drain 的消息放回队列不丢失，后续可再处理', async t => {
   const { e, chat } = lockAwareHarness(t)
   Config.queuedMessagesEnabled = true

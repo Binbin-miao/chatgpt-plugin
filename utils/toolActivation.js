@@ -187,7 +187,7 @@ export function clearToolActivation() {
 export class ToolActivateTool extends AbstractTool {
   name = 'tool_activate'
 
-  description = `按需激活一组可选工具。默认只挂常驻工具，其余工具按组解锁：调用后从下一轮请求起生效，本轮清单不变。可激活组：${Object.entries(GROUP_LABELS).map(([group, label]) => `${group}（${label}）`).join('、')}。同一会话内激活后一直有效。`
+  description = `按需激活一组可选工具。默认只挂常驻工具，其余工具按组解锁：调用后从下一轮请求起生效，本轮清单不变。可激活组：${Object.entries(GROUP_LABELS).map(([group, label]) => `${group}（${label}）`).join('、')}。同一会话内激活后一直有效。注意：若当前任务需要立即使用该组工具，本轮无法变更清单，请直接如实告诉主人「已开启，下一轮可用」，不要声称已经开始执行。`
 
   parameters = {
     properties: {
@@ -206,6 +206,6 @@ export class ToolActivateTool extends AbstractTool {
       const available = Object.keys(GROUP_LABELS).join(' / ')
       return `未激活：没有名为「${String(opts?.group ?? '').slice(0, 20)}」的可激活工具组。可激活组：${available}。`
     }
-    return `已激活工具组 ${result.group}，下一轮请求起可用（本轮清单不变）；对当前会话条件下不满足开关的工具无效。`
+    return `已激活工具组 ${result.group}。注意：本轮请求的工具清单已固定，本轮无法调用该组工具，也无法在本轮继续执行依赖它的任务；请如实告诉主人「已开启，下一轮可用」，不要声称正在执行或稍后自动执行。下一轮请求起可用；对当前会话条件下不满足开关的工具无效。`
   }
 }

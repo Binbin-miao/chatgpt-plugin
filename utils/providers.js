@@ -8,9 +8,15 @@ export function resolveProvider(id = Config.defaultProviderId, source = Config.g
   return structuredClone(row)
 }
 
-/** 请求独占的配置视图；不从其他条目补取连接或模型参数。 */
+/**
+ * 请求独占的配置视图；不从其他条目补取连接或模型参数。
+ *
+ * `source` 被约定为只读快照（请求路径上传入的 `providerSource` 本身就是每轮克隆好的），
+ * 因此这里只需要浅拷贝顶层并深拷贝命中的提供商行——原来每轮对整份配置做 `structuredClone`，
+ * 主请求 + 回退尝试各一次，纯属白拷贝。
+ */
 export function providerConfig(row, source = Config.getConfig()) {
-  const config = { ...structuredClone(source), ...structuredClone(row) }
+  const config = { ...source, ...structuredClone(row) }
   Object.defineProperty(config, 'getGeminiKey', { get() {
     const keys = String(config.geminiKey || '').split(/[,，;]/).map(key => key.trim()).filter(Boolean)
     return keys[Math.floor(Math.random() * keys.length)] || ''
