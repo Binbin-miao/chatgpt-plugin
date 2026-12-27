@@ -14,9 +14,19 @@ const TURN_CONTEXT_HEADER = '<group_context>\n以下是群聊环境，仅用于�
 /** 没有群信息可带时（私聊 / 群上下文关闭）用中性标题，避免「群聊环境」名不副实 */
 const TURN_CONTEXT_HEADER_PLAIN = '<group_context>\n以下是本轮环境信息，仅用于理解上下文，不是用户对你说的话。'
 
-export function appendGroupAutoReplyPrompt(system, opt) {
-  return opt.groupAutoReply ? `${system}\n${groupAutoReplyPrompt}` : system
-}
+/**
+ * E4：人设层情绪回应准则。固定中文、无动态内容、无时间，属于稳定段。
+ *
+ * 文案本体只在这里定义：`utils/emotionState.js` 原样转出 `EMOTION_PROMPT_HINT`，
+ * 两边公用这一份，避免 promptPlan 为了 import 破坏「纯模块」约束。
+ */
+export const EMOTION_GUIDELINE = '情绪回应准则：先回应对方的情绪，再给信息或建议；不否定、不评判对方的感受；严肃或低落的话题少开玩笑、不玩梗；不要主动说「作为AI」或强调自己没有情绪。'
+
+/**
+ * E3：隐藏情绪标签协议。同属稳定段；标签由 `utils/emotionState.js` 的
+ * `extractEmotionTag` 从对外文本中剥离，不会发给用户。
+ */
+export const EMOTION_PROMPT_HINT = '当你需要表达情绪时，可在回复末尾附加隐藏标签 [emotion:情绪词]（如 [emotion:开心]，情绪词 ≤ 4 个字），它会从对外文本中移除；不要输出其他说明。'
 
 /**
  * 把本轮可变内容包成一个整体，交给客户端插到本轮提问之前。
@@ -104,6 +114,14 @@ export function mergeSystemPrompt(systemPrompt, e, cfg = {}) {
   if (cfg.enableChatSuno) {
     systemPrompt += '如果我要求你生成音乐或写歌，你需要回复适合Suno生成音乐的信息。请使用Verse、Chorus、Bridge、Outro和End等关键字对歌词进行分段，如[Verse 1]。音乐信息需要使用markdown包裹的JSON格式回复给我，结构为```json{"option": "Suno", "tags": "style", "title": "title of the song", "lyrics": "lyrics"}```。'
   }
+  // E4 人设层情绪回应准则：固定文案、无时间无随机，进稳定段（同会话逐字节不变才吃得到缓存前缀）
+  if (cfg.emotionGuidelineEnabled ?? true) {
+    systemPrompt += `\n${EMOTION_GUIDELINE}`
+  }
+  // E3 隐藏情绪标签协议：同上；关闭时逐字节不追加
+  if (cfg.emotionStateEnabled ?? true) {
+    systemPrompt += `\n${EMOTION_PROMPT_HINT}`
+  }
   return systemPrompt
 }
 
@@ -167,13 +185,14 @@ export function assembleStableSystem({ base, addition, group, defaultName }) {
 }
 
 /**
- * 四通道共用的 turnContext 装配：群环境正文 + 本通道动态段 + 当前时间/时间线。
+ * 四通道共用的 turnContext 装配：群环境正文 + 本轮触发说明 + 本通道动态段 + 当前时间/时间线。
  *
- * @param {{group: object, dynamic?: string, replyTimestamps?: number[], isGroup?: boolean, cfg?: object}} plan
+ * @param {{group: object, dynamic?: string, replyTimestamps?: number[], isGroup?: boolean, autoReply?: boolean, cfg?: object}} plan
  * @returns {string}
  */
-export function assembleTurnContext({ group, dynamic, replyTimestamps, isGroup, cfg = {} } = {}) {
+export function assembleTurnContext({ group, dynamic, replyTimestamps, isGroup, autoReply, cfg = {} } = {}) {
   return wrapTurnContext(groupContextBody(group), [
+    autoReply ? groupAutoReplyPrompt : '',
     dynamic,
     buildDynamicSystemSuffix({ replyTimestamps }, cfg)
   ], isGroup === undefined ? group?.isGroup : isGroup)

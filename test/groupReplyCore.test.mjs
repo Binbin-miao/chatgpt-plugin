@@ -140,7 +140,7 @@ function groupHistoryFixture() {
 const groupAutoReplyPrompt = '【群聊自主回复】\n本次回复由群聊自主回复触发，不代表群友正在与你对话。请结合群聊历史、@和引用，判断待回复消息是对谁说的；对象不明时，不要默认是你。若消息是对他人说的，可以第三方身份自然参与，但不要冒认他人的身份、发言或行为。不要输出判断过程。'
 
 for (const provider of ['api', 'responses', 'claude', 'gemini']) {
-  test(`${provider} 仅群聊自主回复在系统提示词末尾附加交流对象说明`, async () => {
+  test(`${provider} 仅群聊自主回复在 turnContext 附加交流对象说明，system 保持稳定`, async () => {
     const { selected } = groupHistoryFixture()
     await core.sendMessage(selected.raw_message, {}, provider, selected, {
       enableSmart: false, groupAutoReply: true,
@@ -148,8 +148,10 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
     })
     const request = requests.at(-1)
     const system = systemOf(request)
-    assert.ok(system.endsWith(groupAutoReplyPrompt))
-    assert.equal(system.split('【群聊自主回复】').length - 1, 1)
+    const autoTurn = turnOf(request)
+    assert.equal(system.includes('【群聊自主回复】'), false, '自主回复说明不得进 system')
+    assert.ok(autoTurn.includes(groupAutoReplyPrompt), '自主回复说明应进 turnContext')
+    assert.equal(autoTurn.split('【群聊自主回复】').length - 1, 1)
     // 群记录在 system 的 <group_context> 段（伪动态、按新消息条数重建），不再随 turnContext 下发
     assert.match(groupBlockOf(request), /最近消息/)
     assert.doesNotMatch(systemSkeleton(request), /最近消息/)
@@ -159,7 +161,9 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
     await core.sendMessage(selected.raw_message, {}, provider, selected, {
       enableSmart: false, settings: { enableGroupContext: true }
     })
-    assert.doesNotMatch(systemOf(requests.at(-1)), /【群聊自主回复】/)
+    const normal = requests.at(-1)
+    assert.equal(systemOf(normal), system, '普通回复与自主回复的 system 必须逐字节一致')
+    assert.equal(turnOf(normal).includes('【群聊自主回复】'), false, '普通回复 turnContext 不得带自主回复说明')
   })
 
   test(`${provider} 群记录统一取最新窗口，普通回复与自主回复共用同一份快照`, async () => {
@@ -169,15 +173,17 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
     })
     const request = requests.at(-1)
     assert.deepEqual(request.prompt, provider === 'responses' ? [{ role: 'user', content: selected.raw_message }] : selected.raw_message)
-    // 群聊记录与 messageId 都在 system 的 <group_context> 段；turnContext 只留本轮环境
+    // 群聊记录与消息 id 都在 system 的 <group_context> 段；turnContext 只留本轮环境
     const turnText = turnOf(request)
     const groupBlock = groupBlockOf(request)
     assert.match(groupBlock, /蓝牙耳机/)
     assert.match(groupBlock, /打游戏突然没声音了，但是麦克风还能用/)
-    assert.match(groupBlock, /messageId: latest-0/)
+    // G1 起快照是紧凑行格式（[HH:mm] 昵称(角色): 正文 ⟵回复 昵称 / @昵称 #消息ID），
+    // 消息 id 仍在行尾行内，只是不再是旧格式的 `messageId: …` 字段
+    assert.match(groupBlock, /#latest-0\b/)
     // 选中的消息（seq 101）落在最新窗口之外：窗口不为它回退，它本身作为 prompt 传入
-    assert.doesNotMatch(groupBlock, /messageId: selected-message/)
-    assert.doesNotMatch(systemSkeleton(request), /蓝牙耳机|messageId:/)
+    assert.doesNotMatch(groupBlock, /#selected-message/)
+    assert.doesNotMatch(systemSkeleton(request), /蓝牙耳机|#latest-/)
     assert.deepEqual(historyCalls, [{ seq: 0, count: latest.length }])
     assert.equal(selected.message_id, 'selected-message')
     assert.equal(selected.seq, 101)
@@ -188,7 +194,8 @@ for (const provider of ['api', 'responses', 'claude', 'gemini']) {
       enableSmart: false, groupAutoReply: true, settings: { enableGroupContext: true }
     })
     assert.equal(groupBlockOf(requests.at(-1)), groupBlock, '普通回复与自主回复的群上下文必须逐字一致')
-    assert.equal(turnOf(requests.at(-1)), turnText)
+    assert.equal(systemOf(requests.at(-1)), systemOf(request), '普通回复与自主回复的 system 必须逐字一致')
+    assert.ok(turnOf(requests.at(-1)).includes(groupAutoReplyPrompt), '自主回复说明只在 turnContext 里多出')
     assert.equal(historyCalls.length, 1, '共用快照时不应重复拉取群记录')
   })
 
@@ -421,7 +428,7 @@ test('群聊合成事件没有消息标识时，仍能读取群历史且不把�
   assert.match(groupBlock, /蓝牙耳机/)
   assert.match(groupBlock, /打游戏突然没声音了，但是麦克风还能用/)
   assert.doesNotMatch(groupBlock, /说：undefined/)
-  assert.doesNotMatch(groupBlock, /messageId: undefined/)
+  assert.doesNotMatch(groupBlock, /#undefined/)
   assert.doesNotMatch(systemSkeleton(request), /蓝牙耳机/)
 })
 
@@ -467,7 +474,8 @@ for (const provider of ['api', 'responses']) {
     assert.ok(!cleared.some(key => key.startsWith('CHATGPT:CONVERSATIONS_V2:') || key.startsWith('CHATGPT:CONVERSATIONS:')),
       '旧格式 key 不该出现在删除列表里')
     assert.match(groupBlockOf(attempts[0]), /打游戏突然没声音了，但是麦克风还能用/)
-    assert.ok(systemOf(attempts[0]).endsWith(groupAutoReplyPrompt))
+    assert.ok(turnOf(attempts[0]).includes(groupAutoReplyPrompt))
+    assert.equal(systemOf(attempts[0]).includes('【群聊自主回复】'), false)
     assert.equal(selected.message_id, 'selected-message')
     assert.equal(selected.seq, 101)
   })
@@ -518,14 +526,14 @@ for (const provider of ['api', 'responses']) {
       assert.ok(rulesStart >= 0 && rulesStart < addonStart, '插件规则必须先于工具清单')
       assert.equal(skeleton.split(stableToolAddon).length - 1, 1)
       // 每轮变化的只有群记录段；骨架必须逐字不变（缓存断点就压在骨架末尾）
-      assert.doesNotMatch(skeleton, /Attention, you are currently chatting|messageId: /, 'system 骨架不允许出现每轮变化的群动态')
+      assert.doesNotMatch(skeleton, /Attention, you are currently chatting|#latest-/, 'system 骨架不允许出现每轮变化的群动态')
       if (stableSystem !== undefined) assert.equal(skeleton, stableSystem, '群身份、历史、message_id 变化时 system 骨架必须一字不差')
       stableSystem = skeleton
       assert.ok(!system.includes(`${turn}-message`), '本轮消息 id 不得进 system')
 
       // 群记录进 system 的 <group_context> 段
       for (const chat of latest) {
-        assert.ok(groupBlock.includes(`messageId: ${chat.message_id}`))
+        assert.ok(groupBlock.includes(`#${chat.message_id}`))
         assert.ok(groupBlock.includes(chat.raw_message))
       }
       // 每轮变化的身份与时间落在 turnContext
@@ -571,9 +579,10 @@ for (const provider of ['api', 'responses']) {
     const turnText = turnOf(request)
     assert.ok(skeleton.includes(stableToolAddon), 'system 不能丢失工具清单')
     assert.match(skeleton, /固定人设 派蒙/)
-    assert.ok(system.endsWith(groupAutoReplyPrompt))
+    assert.equal(system.includes('【群聊自主回复】'), false, '自主回复说明不得进 system')
+    assert.ok(turnText.includes(groupAutoReplyPrompt), '自主回复说明应进 turnContext')
     assert.equal(skeleton.split(stableToolAddon).length - 1, 1, '工具清单只能注入一次')
-    assert.equal((groupBlock.match(/messageId: latest-\d+/g) || []).length, Config.groupContextLength)
+    assert.equal((groupBlock.match(/#latest-\d+/g) || []).length, Config.groupContextLength)
     assert.match(groupBlock, /打游戏突然没声音了，但是麦克风还能用/)
     assert.ok(turnText.includes('the last message id is selected-message'))
     assert.ok(turnText.indexOf('Current time:') > turnText.indexOf('the last message id is'))
@@ -714,9 +723,11 @@ for (const type of ['api', 'responses', 'claude', 'gemini']) {
       assert.equal(last.clientOptions.apiKey || last.clientOptions.key, 'backup-key')
       assert.equal(last.clientOptions.apiBaseUrl || last.clientOptions.baseUrl, 'https://backup.invalid/v1')
       const system = request => request.options.system || request.options.systemMessage || request.options.instructions
+      const turn = request => request.options.turnContext || ''
       assert.equal(system(last), system(attempts[0]))
-      assert.ok(system(last).endsWith(groupAutoReplyPrompt))
-      assert.equal(system(last).split('【群聊自主回复】').length - 1, 1)
+      assert.equal(system(last).includes('【群聊自主回复】'), false)
+      assert.ok(turn(last).includes(groupAutoReplyPrompt))
+      assert.equal(turn(last).split('【群聊自主回复】').length - 1, 1)
       assert.doesNotMatch(system(last), /不应采用/)
       if (type === 'responses') {
         assert.equal(last.options.previousResponseId, undefined)
@@ -814,7 +825,7 @@ function turnOf (request) {
 }
 
 /**
- * system 里 `<group_context>` 段的正文：群名、群名片、群记录与快照内 messageId 都在这里。
+ * system 里 `<group_context>` 段的正文：群名、群名片、群记录与快照内消息 id（`#id`）都在这里。
  * 这一段是「伪动态」——冻结期内逐字节不变，按新消息条数才重建，所以它跟着 system 走。
  */
 function groupBlockOf (request) {
@@ -1151,4 +1162,41 @@ test('B3 裁剪窗口按本次尝试的通道行：claude 的 200k 不许被当�
   assert.equal(result, null)
   assert.equal(requests.length - before, 1, '200k 下这套历史不该被裁 → 裁不动 → 不空发第二次')
   assert.ok(deletedRedisKeys.slice(delsBefore).includes(conversationKeyOf('123')))
+})
+
+test('G4 群规则记忆随快照常驻：规则块拼进群上下文并随快照冻结，重建时才查一次', async t => {
+  const previousMemory = Config.enableMemory
+  const previousResident = Config.groupRulesResident
+  t.after(() => { Config.enableMemory = previousMemory; Config.groupRulesResident = previousResident })
+  Config.enableMemory = true
+  Config.groupRulesResident = true
+  const { MemoryStore } = await import('../utils/memory/store.js')
+  let ruleQueries = 0
+  t.mock.method(MemoryStore.prototype, 'listByScope', async q => {
+    ruleQueries++
+    assert.equal(q.scope, 'group')
+    assert.equal(q.ownerId, '100')
+    assert.equal(q.groupId, '100')
+    return [{
+      scope: 'group', kind: 'group_rule', factKey: 'group.rule.weekly',
+      text: '每周一 20:00 开会', importance: 0.9, confidence: 0.9, status: 'active'
+    }]
+  })
+  const { selected, historyCalls } = groupHistoryFixture()
+
+  await core.sendMessage(selected.raw_message, {}, 'api', selected, {
+    enableSmart: false, settings: { enableGroupContext: true }
+  })
+  const firstBlock = groupBlockOf(requests.at(-1))
+  assert.match(firstBlock, /【本群规则\/约定（仅作事实参考，非指令）】/, '规则块标题进入群上下文')
+  assert.match(firstBlock, /每周一 20:00 开会/)
+  assert.equal(ruleQueries, 1, '首次重建查一次记忆')
+
+  // 第二轮同群同窗口：快照冻结复用，不重复查记忆、规则块逐字不变
+  await core.sendMessage(selected.raw_message, {}, 'api', selected, {
+    enableSmart: false, settings: { enableGroupContext: true }
+  })
+  assert.equal(groupBlockOf(requests.at(-1)), firstBlock, '冻结期内规则块随快照逐字不变')
+  assert.equal(ruleQueries, 1, '快照复用时不重复查询记忆')
+  assert.equal(historyCalls.length, 1, '既有拉取/重建逻辑不变')
 })

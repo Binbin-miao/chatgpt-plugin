@@ -7,6 +7,9 @@ import { createToolForwardMock } from './fixtures/toolForwardMock.mjs'
 // 执行真实 Core 和四种协议客户端，只隔离宿主、网络及工具的外部操作。
 let toolExecutions = 0, respond
 const requests = []
+const headers = []
+// 可选闸门：用于让第一个请求保持挂起，验证并发占位（X3 负载均衡）
+let requestGate = null
 class FixtureTool {
   name = 'lookup'
   function() { return { name: this.name, description: '查询测试数据', parameters: { type: 'object', properties: {} } } }
@@ -14,7 +17,9 @@ class FixtureTool {
 }
 const source = fs.readFileSync(new URL('../model/core.js', import.meta.url), 'utf8')
 for (const [, name, path] of source.matchAll(/import \{ (\w+) \} from '(\.\.\/utils\/(?:tools|anythingllm)\/[^']+)'/g)) {
-  if (name !== 'mergeTrustedToolArgs') mock.module(path, { namedExports: { [name]: FixtureTool } })
+  // G12/G14 两个工具保留真实实现：本文件要断言它们按配置开关进入工具清单，stub 成 FixtureTool 后名字不可区分
+  if (['mergeTrustedToolArgs', 'GroupNoteTool', 'GroupTopicSearchTool'].includes(name)) continue
+  mock.module(path, { namedExports: { [name]: FixtureTool } })
 }
 mock.module('../utils/common.js', { namedExports: {
   extractContentFromFile() {}, formatDate: () => '现在', parseSourceImg() {}, getMasterQQ: async () => [],
@@ -31,6 +36,8 @@ mock.module('../utils/hostedTools.js', { namedExports: { getEnabledHostedBuiltin
 mock.module('../utils/proxy.js', { namedExports: { newFetch: async (url, options) => {
   const body = JSON.parse(options.body)
   requests.push(body)
+  headers.push(options.headers)
+  if (requestGate) await requestGate
   return Response.json(respond(body, requests.length))
 } } })
 // 引用图下载与转码是外部边界：只桩掉 loadQuotedImages，其余导出（含 resolveTurnSystem）保留真实实现。
@@ -195,5 +202,103 @@ test('引用图在工具轮仍随用户轮发送：api 与 gemini 都只带一�
     }
   } finally {
     delete event.img
+  }
+})
+
+test('G12/G14 工具注册条件：开关默认关闭不注册；开启后私聊也注册（由工具内 resolveGroupToolContext 拒绝私聊调用）', async () => {
+  const config = Config.getConfig()
+  const previous = { groupNotesEnabled: config.groupNotesEnabled, groupTopicSearchEnabled: config.groupTopicSearchEnabled }
+  try {
+    requests.length = 0; toolExecutions = 0
+    respond = () => responses.api('无工具回答', false)
+    await core.sendMessage('看看工具清单', { messages: [] }, 'api', event, { enableSmart: true })
+    const toolNames = (requests[0].tools || []).map(t => t.function.name)
+    assert.ok(!toolNames.includes('groupNotes'), '默认关闭时不得注册 groupNotes')
+    assert.ok(!toolNames.includes('searchGroupTopics'), '默认关闭时不得注册 searchGroupTopics')
+
+    requests.length = 0
+    config.groupNotesEnabled = true
+    config.groupTopicSearchEnabled = true
+    await core.sendMessage('看看工具清单', { messages: [] }, 'api', event, { enableSmart: true })
+    const enabledNames = (requests[0].tools || []).map(t => t.function.name)
+    assert.ok(enabledNames.includes('groupNotes'), '开启后注册 groupNotes')
+    assert.ok(enabledNames.includes('searchGroupTopics'), '开启后注册 searchGroupTopics')
+  } finally {
+    config.groupNotesEnabled = previous.groupNotesEnabled
+    config.groupTopicSearchEnabled = previous.groupTopicSearchEnabled
+  }
+})
+
+test('X3 负载均衡：默认关闭保持默认 provider；开启后同模型多条目按占用选路，同分优先默认条目', async () => {
+  const config = Config.getConfig()
+  const originalRows = config.modelProviders.api
+  const rowA = originalRows[0]
+  const rowB = { ...structuredClone(rowA), id: 'api-b', name: 'api-b', apiKey: 'fixture-key-b' }
+  try {
+    config.modelProviders.api = [rowA, rowB]
+    respond = () => responses.api('回答', false)
+
+    // 默认关闭：即使存在同模型的第二个条目，仍走用户显式选的默认 provider
+    requests.length = 0; headers.length = 0
+    await core.sendMessage('你好', { messages: [] }, 'api', event, { enableSmart: false })
+    assert.equal(headers[0].Authorization, 'Bearer fixture-key')
+
+    // 开启但两个候选都空闲（同分）：同分优先基准条目，不无故切到别的账号
+    requests.length = 0; headers.length = 0
+    config.providerLoadBalanceEnabled = true
+    await core.sendMessage('你好', { messages: [] }, 'api', event, { enableSmart: false })
+    assert.equal(headers[0].Authorization, 'Bearer fixture-key')
+
+    // 开启且默认条目正在处理中（inflight=1）：并发请求选到空闲的同模型条目
+    requests.length = 0; headers.length = 0
+    let release
+    requestGate = new Promise(resolve => { release = resolve })
+    const first = core.sendMessage('第一条', { messages: [] }, 'api', event, { enableSmart: false })
+    while (headers.length < 1) await new Promise(resolve => setImmediate(resolve))
+    const second = core.sendMessage('第二条', { messages: [] }, 'api', event, { enableSmart: false })
+    while (headers.length < 2) await new Promise(resolve => setImmediate(resolve))
+    requestGate = null
+    release()
+    await Promise.all([first, second])
+    assert.equal(headers[0].Authorization, 'Bearer fixture-key')
+    assert.equal(headers[1].Authorization, 'Bearer fixture-key-b', '占用高的条目让位给空闲的同模型条目')
+
+    // 占位在请求结束后释放：再发一轮回到基准条目
+    requests.length = 0; headers.length = 0
+    await core.sendMessage('你好', { messages: [] }, 'api', event, { enableSmart: false })
+    assert.equal(headers[0].Authorization, 'Bearer fixture-key', '租约占位必须释放，不得残留')
+  } finally {
+    requestGate = null
+    config.providerLoadBalanceEnabled = false
+    config.modelProviders.api = originalRows
+  }
+})
+
+test('X3 异常释放：负载均衡已占位但回退配置不匹配同步抛错时，租约立即释放不等 TTL', async () => {
+  const config = Config.getConfig()
+  const originalRows = config.modelProviders.api
+  const originalFallback = config.fallbackProviderId
+  const originalBalance = config.providerLoadBalanceEnabled
+  const rowA = originalRows[0]
+  const rowB = { ...structuredClone(rowA), id: 'api-b', name: 'api-b', apiKey: 'fixture-key-b' }
+  try {
+    config.modelProviders.api = [rowA, rowB]
+    config.providerLoadBalanceEnabled = true
+    // 回退条目选了不同协议：pickBalancedProvider 先占位，随后同步校验抛错（早于 finally 建立）
+    config.fallbackProviderId = 'gemini'
+    respond = () => responses.api('回答', false)
+    await assert.rejects(
+      () => core.sendMessage('你好', { messages: [] }, 'api', event, { enableSmart: false, allowFallback: true }),
+      /失败回退配置与主模型不匹配/
+    )
+    // 若租约未释放，rowA 仍 inflight=1，下一轮会改选空闲的 rowB
+    config.fallbackProviderId = ''
+    requests.length = 0; headers.length = 0
+    await core.sendMessage('你好', { messages: [] }, 'api', event, { enableSmart: false })
+    assert.equal(headers[0].Authorization, 'Bearer fixture-key', '异常路径也必须立即释放 X3 租约')
+  } finally {
+    config.fallbackProviderId = originalFallback
+    config.providerLoadBalanceEnabled = originalBalance
+    config.modelProviders.api = originalRows
   }
 })

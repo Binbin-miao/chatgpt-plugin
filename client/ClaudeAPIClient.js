@@ -9,48 +9,15 @@ import { normalizeModelText } from '../utils/thinking.js'
 import { fetchWithConnectionRetry } from '../utils/network-retry.js'
 import { redactArgsForLog } from '../utils/toolArgRedaction.js'
 import { buildClaudeImageBlocks, pickMediaList } from '../utils/visionPayload.js'
+import { attachRollingCacheBreakpoints, cacheControl, downgradeCacheTtl } from './claudePromptCache.js'
+import { computeCachePrefixHash, isCachePrefixStatsEnabled, recordCachePrefixSample } from '../utils/cachePrefixStats.js'
+import { createToolCallGuard, limitToolResult, resolveToolName } from '../utils/toolCallPolicy.js'
 
 const BASEURL = 'https://api.anthropic.com'
-
-/**
- * 在发给 Anthropic 的请求副本上，给「本轮之前的最后一条稳定历史消息」打缓存断点。
- *
- * 只打在 history 已有的消息上，不碰本轮（最后一条）消息：turnContext 并进本轮、下一轮
- * 会消失，打在它上面只增写不命中。只改请求副本，调用方的 messages / 落库 history 里的
- * 对象与 content 数组都不原地修改。Anthropic 要求 cache_control 只能挂在合法内容块上，
- * 挂在 tool_use / tool_result 等块上会破坏工具配对，因此只挂最后一个 text 块，找不到就跳过。
- * （system 已用 1 个断点，这里再加 1 个，共 2 个，不超过 Anthropic 的 4 个上限。）
- */
-function attachHistoryCacheBreakpoint (messages) {
-  if (!Array.isArray(messages) || messages.length < 2) return messages
-  const targetIndex = messages.length - 2
-  const target = messages[targetIndex]
-  if (!target || !['user', 'assistant'].includes(target.role)) return messages
-
-  let blocks
-  if (typeof target.content === 'string') {
-    if (!target.content) return messages
-    blocks = [{ type: 'text', text: target.content }]
-  } else if (Array.isArray(target.content)) {
-    blocks = target.content.map(part => (part && typeof part === 'object' ? { ...part } : part))
-  } else {
-    return messages
-  }
-  let blockIndex = -1
-  for (let i = blocks.length - 1; i >= 0; i -= 1) {
-    const block = blocks[i]
-    if (block?.type === 'text' && typeof block.text === 'string') {
-      blockIndex = i
-      break
-    }
-  }
-  if (blockIndex < 0) return messages
-  blocks[blockIndex] = { ...blocks[blockIndex], cache_control: { type: 'ephemeral' } }
-  return messages.map((message, index) => {
-    if (!message || typeof message !== 'object') return message
-    return index === targetIndex ? { ...message, content: blocks } : { ...message }
-  })
-}
+/** 已确认不接受 1h TTL 的通道（baseUrl|model）；命中后不再发送 ttl，避免每轮多打一次 400 */
+const ttlUnsupported = new Set()
+/** 探测「这个 400 是不是 ttl 引起的」连续失败次数；到 2 次后不再探测，避免模型名写错时每轮双发 */
+const ttlProbeMiss = new Map()
 
 /**
  * @typedef {Object} Content
@@ -179,6 +146,9 @@ export class ClaudeAPIClient extends BaseClient {
      * @see https://docs.anthropic.com/claude/reference/messages_post
      */
     let body = {}
+    const ttlKey = `${this.baseUrl}|${opt.model || this.model || ''}`
+    const requestedTtl = opt.cacheTtl === '1h' && !ttlUnsupported.has(ttlKey) ? '1h' : '5m'
+    const cacheControlOf = () => cacheControl(requestedTtl)
     if (Array.isArray(opt.system)) {
       body.system = opt.system
     } else if (opt.system) {
@@ -195,10 +165,10 @@ export class ClaudeAPIClient extends BaseClient {
         ? Math.max(0, Math.min(opt.systemStableLength, text.length))
         : text.length
       if (stableLength === 0) {
-        body.system = [{ type: 'text', text, cache_control: { type: 'ephemeral' } }]
+        body.system = [{ type: 'text', text, cache_control: cacheControlOf() }]
       } else {
         body.system = [
-          { type: 'text', text: text.slice(0, stableLength), cache_control: { type: 'ephemeral' } }
+          { type: 'text', text: text.slice(0, stableLength), cache_control: cacheControlOf() }
         ]
         const dynamicPart = text.slice(stableLength)
         if (dynamicPart) body.system.push({ type: 'text', text: dynamicPart })
@@ -207,7 +177,7 @@ export class ClaudeAPIClient extends BaseClient {
     body = Object.assign(body, {
       model: opt.model || this.model || 'claude-3-opus-20240229',
       max_tokens: opt.max_tokens || 65536,
-      messages: attachHistoryCacheBreakpoint(messages),
+      messages: attachRollingCacheBreakpoints(messages, { ttl: requestedTtl }),
       stream: false
     })
     if (Number.isFinite(opt.temperature)) {
@@ -221,20 +191,42 @@ export class ClaudeAPIClient extends BaseClient {
       logger.info("body: " + JSON.stringify(body, null, 2))
       logger.info(`sendMessage (${messages.length} messages)`, body)
     }
-    let url = `${this.baseUrl}/v1/messages`
-    let result = await fetchWithConnectionRetry(this.fetch, url, {
+    const url = `${this.baseUrl}/v1/messages`
+    const send = payload => fetchWithConnectionRetry(this.fetch, url, {
       headers: {
         'anthropic-version': '2023-06-01',
         'x-api-key': this.key,
         'content-type': 'application/json'
       },
       method: 'POST',
-      body: JSON.stringify(body)
+      body: JSON.stringify(payload)
     }, {
       onRetry: ({ error, retry, maxRetries, delayMs }) => {
         logger.warn(`[Chatgpt][Claude] 连接失败 (${error.code || error.message})，${delayMs / 1000} 秒后进行第 ${retry}/${maxRetries} 次重试`)
       }
     })
+    let result = await send(body)
+    // 1h TTL 是写入更贵的选择，第三方 Anthropic 兼容端点不一定认这个字段。
+    // 400/422 时去掉 ttl 重试一次；只有重试成功才认定是 ttl 被拒并记住通道，
+    // 连续两次证明无关（如模型名写错）后不再探测，避免每轮双发请求。
+    if ((result.status === 400 || result.status === 422) && requestedTtl === '1h' && (ttlProbeMiss.get(ttlKey) || 0) < 2) {
+      let detail = ''
+      try {
+        detail = await result.clone().text()
+      } catch {}
+      const retryBody = downgradeCacheTtl(body)
+      const retry = await send(retryBody)
+      if (retry.ok) {
+        ttlUnsupported.add(ttlKey)
+        ttlProbeMiss.delete(ttlKey)
+        body = retryBody
+        result = retry
+        logger.warn(`[Chatgpt][Claude] 上游拒绝 1h 缓存 TTL，已降级为 5 分钟并记住该通道：${detail.slice(0, 160)}`)
+      } else {
+        ttlProbeMiss.set(ttlKey, (ttlProbeMiss.get(ttlKey) || 0) + 1)
+        retry.body?.cancel?.().catch(() => {})
+      }
+    }
     if (result.status !== 200) {
       throw new Error(await result.text())
     }
@@ -267,6 +259,26 @@ export class ClaudeAPIClient extends BaseClient {
       ? ''
       : ` | 缓存命中(${cacheReadTokens}, ${cacheHitRate.toFixed(1)}%)`
     logger.info(`[Chatgpt][Claude]${this.providerName ? `[${this.providerName}]` : ''} 输入Token(${totalInputTokens})${body.max_tokens ? ` | 回复上限(${body.max_tokens})` : ''} | 回答Token(${outputTokens}) | 累计Token(${totalTokens})${cacheWriteInfo}${cacheReadInfo}`)
+    if (isCachePrefixStatsEnabled()) {
+      // system 只取第一块稳定段（后面的块是每轮变化的时间/message_id，进哈希会让前缀恒变）
+      const modelName = body.model || this.model || ''
+      const stableSystem = Array.isArray(body.system) ? body.system[0]?.text : body.system
+      const { prefixHash, prefixKnown } = computeCachePrefixHash({
+        model: modelName,
+        system: stableSystem,
+        tools: body.tools
+      })
+      recordCachePrefixSample({
+        prefixHash,
+        prefixKnown,
+        model: modelName,
+        read: cacheReadTokens,
+        write: cacheWriteTokens,
+        input: totalInputTokens,
+        output: outputTokens,
+        sessionKey: opt.conversationId || opt.conversationKey || opt.promptCacheKey
+      })
+    }
     return response
   }
 
@@ -348,6 +360,8 @@ export class ClaudeAPIClient extends BaseClient {
     let toolRoundCount = 0
     let toolMode = opt.toolMode || 'AUTO'
     const maxToolRounds = Config.llm_maxToolRounds || 3
+    /** 同参数重复调用守卫：跨工具轮共享计数，第 3 次起不再执行 */
+    const toolGuard = createToolCallGuard()
     /** 工具轮思考（含被重归类的独白），跨轮累积后并入最终 thinking_text */
     let toolRoundThinking = ''
 
@@ -432,51 +446,59 @@ export class ClaudeAPIClient extends BaseClient {
       for (const toolUse of toolUses) {
         const name = toolUse.name
         const args = _.cloneDeep(toolUse.input || {})
-        const chosenTool = this.tools.find(t => t.name === name)
+        const resolvedName = resolveToolName(name, this.tools.map(t => t.name))
+        if (resolvedName !== name) logger.info(`[Chatgpt][Claude][工具名修复] ${name} -> ${resolvedName}`)
+        const chosenTool = this.tools.find(t => t.name === resolvedName)
         let resultContent
         let isError = false
         logger.info(`[Chatgpt][Claude][工具调用][${name}]: ${JSON.stringify(args)}`)
-        try {
-          if (!chosenTool) {
-            isError = true
-            resultContent = `Function ${name} not found.`
-            logger.warn(resultContent)
-          } else {
-            let execArgs
-            if (chosenTool.isMcpTool) {
-              execArgs = Object.assign({}, args)
+        const guard = toolGuard.check(resolvedName, args)
+        if (guard.blocked) {
+          resultContent = guard.message
+          logger.warn(`[Chatgpt][Claude][工具熔断][${resolvedName}]: ${guard.message}`)
+        } else {
+          try {
+            if (!chosenTool) {
+              isError = true
+              resultContent = `Function ${name} not found.`
+              logger.warn(resultContent)
             } else {
-              execArgs = Object.assign({}, args, {
-                isAdmin: ['admin', 'owner'].includes(this.e?.sender?.role) || (this.e?.group?.is_admin && this.e?.isMaster),
-                sender: this.e?.sender?.user_id,
-                mode: 'claude'
-              })
-              if (!execArgs.groupId) {
-                const defaultGroupId = this.e?.group_id || this.e?.sender?.user_id
-                if (defaultGroupId) {
-                  execArgs.groupId = `${defaultGroupId}`
+              let execArgs
+              if (chosenTool.isMcpTool) {
+                execArgs = Object.assign({}, args)
+              } else {
+                execArgs = Object.assign({}, args, {
+                  isAdmin: ['admin', 'owner'].includes(this.e?.sender?.role) || (this.e?.group?.is_admin && this.e?.isMaster),
+                  sender: this.e?.sender?.user_id,
+                  mode: 'claude'
+                })
+                if (!execArgs.groupId) {
+                  const defaultGroupId = this.e?.group_id || this.e?.sender?.user_id
+                  if (defaultGroupId) {
+                    execArgs.groupId = `${defaultGroupId}`
+                  }
                 }
               }
+              resultContent = await chosenTool.func(execArgs, this.e)
+              logger.info(`[Chatgpt][Claude][工具返回][${name}]: ${this._stringifyToolResult(resultContent)}`)
             }
-            resultContent = await chosenTool.func(execArgs, this.e)
-            logger.info(`[Chatgpt][Claude][工具返回][${name}]: ${this._stringifyToolResult(resultContent)}`)
+          } catch (err) {
+            isError = true
+            resultContent = `Error executing function ${name}: ${err.message}`
+            logger.error(resultContent)
           }
-        } catch (err) {
-          isError = true
-          resultContent = `Error executing function ${name}: ${err.message}`
-          logger.error(resultContent)
         }
         toolForwardRecords.push({
           platform: 'Claude',
           round: toolRoundCount,
-          name,
-          args: redactArgsForLog(name, args),
+          name: resolvedName,
+          args: redactArgsForLog(resolvedName, args),
           result: resultContent
         })
         toolResults.push({
           type: 'tool_result',
           tool_use_id: toolUse.id,
-          content: this._stringifyToolResult(resultContent),
+          content: limitToolResult(this._stringifyToolResult(resultContent), Config.toolResultMaxChars),
           ...(isError ? { is_error: true } : {})
         })
       }
