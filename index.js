@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import plugin from '../../lib/plugins/plugin.js'
 import { Config } from './utils/config.js'
 import { createServer, runServer } from './server/index.js'
 
@@ -35,7 +36,14 @@ for (let i in files) {
     logger.error(ret[i].reason)
     continue
   }
-  apps[name] = ret[i].value[Object.keys(ret[i].value)[0]]
+  // 一个 app 文件可能同时导出插件类与可单测的辅助函数（如 apps/chat.js 的
+  // isFirstPersonCall/buildQueuedEvent）。Yunzai loader 只会把这里的值当插件类 new，
+  // 所以必须挑出 plugin 子类：按导出名取第一个会取到辅助函数，导致整个聊天主类不注册。
+  const mod = ret[i].value
+  const pluginClass = Object.values(mod).find(
+    value => typeof value === 'function' && value.prototype instanceof plugin
+  )
+  apps[name] = pluginClass || mod[Object.keys(mod)[0]]
 }
 import McpManager from './utils/mcp.js'
 import { resumePendingRawTail } from './utils/memory/autoMigrate.js'
