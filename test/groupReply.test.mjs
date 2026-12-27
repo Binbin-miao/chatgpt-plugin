@@ -211,7 +211,7 @@ test('检查到点后等待安静10秒，新增消息继续延后且各群独立
   assert.deepEqual(requests.map(r => r.data.groupId), ['200'])
   await tick(4999)
   assert.equal(requests.length, 1)
-  groupReply.observe(event('继续聊天'))
+  groupReply.observe(event('继续聊天', { user_id: '456', sender: { user_id: '456', role: 'member' } }))
   await tick(1)
   assert.equal(requests.length, 1)
   await tick(9999)
@@ -296,7 +296,8 @@ test('判断可选择合并窗口内较早的消息，使用原始事件身份�
   groupReply.observe(first)
   groupReply.observe(first)
   first.msg = '后续插件改写'
-  groupReply.observe(event('补充'))
+  // G3 起同一人在窗口内的多条会合并为一个候选；这里换成另一位群友，保留「可选较早候选」的验证
+  groupReply.observe(event('补充', { user_id: '456', sender: { user_id: '456', role: 'member' } }))
   await tick(60000)
   assert.equal(requests[0].data.candidateLabels.length, 2)
   assert.deepEqual(replies, ['需要回复的问题'])
@@ -336,13 +337,17 @@ test('自主回复保留云崽不可枚举的群和机器人属性，同时隔�
 })
 
 test('窗口条数默认 50、下限 20；长文本被截断，纯图片仅作为类型参与判断', async () => {
-  for (let i = 0; i < 60; i++) groupReply.observe(event(`消息${i}`))
+  // G3 同人同窗口多条会合并为 1 个候选；每条用不同发言人，保留「窗口条数 = 候选数」的验证
+  for (let i = 0; i < 60; i++) {
+    const userId = String(1000 + i)
+    groupReply.observe(event(`消息${i}`, { user_id: userId, sender: { user_id: userId, role: 'member' } }))
+  }
   await tick(60000)
   assert.equal(requests[0].data.history.length, 50)
   assert.equal(requests[0].data.candidateLabels.length, 50)
   Config.groupReply.historyCount = 1
   groupReply.observe(event('长'.repeat(4000)))
-  groupReply.observe(event('', { message: [{ type: 'image', url: 'https://secret.example/image' }] }))
+  groupReply.observe(event('', { user_id: '777', sender: { user_id: '777', role: 'member' }, message: [{ type: 'image', url: 'https://secret.example/image' }] }))
   await tick(60000)
   const history = requests[1].data.history
   assert.equal(history.length, 20)
@@ -573,7 +578,7 @@ test('候选标签接受大小写、空格、纯序号与数字写法', async ()
   for (const value of ['c2', ' C2 ', '2', 2]) {
     decision = async () => ({ text: JSON.stringify({ confidence: 1, candidate: value }) })
     groupReply.observe(event('第一条'))
-    groupReply.observe(event('第二条'))
+    groupReply.observe(event('第二条', { user_id: '456', sender: { user_id: '456', role: 'member' } }))
     await tick(60000)
     assert.equal(replies.at(-1), '第二条', JSON.stringify({ value }))
   }
@@ -667,4 +672,234 @@ test('主人豁免和关闭限流不读取候选额度，Redis故障记录错误
   assert.equal(rateReads, 1)
   assert.deepEqual(replies, ['主人消息', '关闭限流', '读取故障'])
   assert.match(errors[0], /群 100 限额预筛失败：Redis不可用/)
+})
+
+test('G2 冷场抑制：bot 发言后连续达到上限个周期无人接话，群友消息立即清零并只跳过一次判断', async t => {
+  Config.groupReplyColdStreak = 2
+  t.after(() => { delete Config.groupReplyColdStreak })
+  decision = async data => ({ text: JSON.stringify({ confidence: 1, candidate: data.candidateLabels[0] }) })
+  respond = async (e, options) => { assert.equal(options.automatic, true); await e.reply(e.msg) }
+  groupReply.observe(event('第一句'))
+  await tick(60000)
+  assert.deepEqual(replies, ['第一句'])
+  const state = groupReply.groups.get('999:100')
+  assert.ok(state.lastBotReplyAt > 0, 'bot 发言后记录等待接话时刻')
+  assert.equal(state.unansweredCount, 0)
+  await tick(60000)
+  assert.equal(state.unansweredCount, 1, '第一个空转周期无人接话 → 冷场 +1')
+  await tick(60000)
+  assert.equal(state.unansweredCount, 2)
+  assert.equal(requests.length, 1, '无人接话的空转周期不调用判断模型')
+  // 冷场后群友发言：计数立即清零，同时只标记下一次判断跳过一次
+  groupReply.observe(event('有人说话了'))
+  assert.equal(state.unansweredCount, 0, '群友消息立即清零冷场计数，不等下一轮判断')
+  assert.equal(state.coldSuppressNext, true, '达阈值后的群友消息触发一次性抑制标记')
+  await tick(60000)
+  assert.equal(requests.length, 1, '冷场抑制只跳过本轮判断，pending 保留到下一拍')
+  assert.equal(state.coldSuppressNext, false, '抑制标记只消费一次，不无限跳过')
+  assert.equal(state.pending.size, 1, 'pending 保留到下一拍')
+  assert.equal(infos.filter(line => line.includes('冷场抑制跳过')).length, 1)
+  // 无需新消息，下一拍立即恢复判断，不延迟多个周期
+  await tick(60000)
+  assert.equal(requests.length, 2, '最多跳过一次，下一拍恢复判断')
+  assert.equal(replies[1], '有人说话了')
+})
+
+test('G2 未达上限时群友消息立即清零冷场计数（即使没人接 bot 的话）', async t => {
+  Config.groupReplyColdStreak = 2
+  t.after(() => { delete Config.groupReplyColdStreak })
+  decision = async data => ({ text: JSON.stringify({ confidence: 1, candidate: data.candidateLabels[0] }) })
+  respond = async e => { await e.reply(e.msg) }
+  groupReply.observe(event('开场白'))
+  await tick(60000)
+  const state = groupReply.groups.get('999:100')
+  await tick(60000)
+  assert.equal(state.unansweredCount, 1)
+  groupReply.observe(event('群友接话', { user_id: '456', sender: { user_id: '456', role: 'member' } }))
+  assert.equal(state.unansweredCount, 0, '出现群友消息立即清零')
+  assert.equal(state.coldSuppressNext, false, '未达阈值不触发冷场抑制')
+  await tick(60000)
+  assert.equal(requests.length, 2, '清零后正常判断，不触发冷场抑制')
+})
+
+test('G3 同一人连续多条合并为一个候选：正文按序拼接、标签仍为 cN，回复目标取最后一条', async () => {
+  decision = async data => ({ text: JSON.stringify({ confidence: 1, candidate: data.candidateLabels[0] }) })
+  respond = async e => { await e.reply(e.msg) }
+  groupReply.observe(event('第一段'))
+  groupReply.observe(event('第二段'))
+  groupReply.observe(event('第三段'))
+  await tick(60000)
+  assert.equal(requests.length, 1)
+  assert.deepEqual(requests[0].data.candidateLabels, ['c1'])
+  const candidates = requests[0].data.history.filter(m => 'candidate' in m)
+  assert.equal(candidates.length, 1)
+  assert.equal(candidates[0].candidate, 'c1')
+  assert.equal(candidates[0].text, '第一段\n第二段\n第三段')
+  assert.equal(requests[0].data.history.length, 3, 'history 仍保留原始三条作为上下文')
+  assert.deepEqual(replies, ['第一段\n第二段\n第三段'], '回复正文使用合并文本')
+})
+
+test('G3 不同人交替发言各自合并：A、B 交替 → 2 个候选', async () => {
+  decision = async data => ({ text: JSON.stringify({ confidence: 0, candidate: data.candidateLabels[0] }) })
+  const a = { user_id: '123', sender: { user_id: '123', role: 'member' } }
+  const b = { user_id: '456', sender: { user_id: '456', role: 'member' } }
+  groupReply.observe(event('A1', a))
+  groupReply.observe(event('B1', b))
+  groupReply.observe(event('A2', a))
+  groupReply.observe(event('B2', b))
+  await tick(60000)
+  assert.deepEqual(requests[0].data.candidateLabels, ['c1', 'c2'])
+  const candidates = requests[0].data.history.filter(m => 'candidate' in m)
+  assert.deepEqual(candidates.map(m => m.text), ['A1\nA2', 'B1\nB2'])
+})
+
+test('G3 合并窗口设为 0 关闭合并；合并正文超过 1000 字截断', async t => {
+  t.after(() => { delete Config.groupReplyMergeWindowMs })
+  decision = async data => ({ text: JSON.stringify({ confidence: 0 }) })
+  Config.groupReplyMergeWindowMs = 0
+  groupReply.observe(event('一'))
+  groupReply.observe(event('二'))
+  groupReply.observe(event('三'))
+  await tick(60000)
+  assert.deepEqual(requests[0].data.candidateLabels, ['c1', 'c2', 'c3'])
+  // 重新开启默认合并窗口：三条各 600 字 → 合并文本严格截到 1000 字
+  delete Config.groupReplyMergeWindowMs
+  groupReply.observe(event('长'.repeat(600)))
+  groupReply.observe(event('长'.repeat(600) + 'b'))
+  groupReply.observe(event('长'.repeat(600) + 'c'))
+  await tick(60000)
+  const merged = requests[1].data.history.find(m => 'candidate' in m)
+  assert.equal(merged.text.length, 1000)
+  assert.ok(merged.text.endsWith('…'))
+})
+
+test('G7 概率 0：跳过本轮并保留 pending，欠债达上限强制判定一次并清零', async t => {
+  Config.groupReplyReplyProbability = 0
+  Config.groupReplyMaxDebt = 2
+  t.after(() => { delete Config.groupReplyReplyProbability; delete Config.groupReplyMaxDebt })
+  decision = async data => ({ text: JSON.stringify({ confidence: 0, candidate: data.candidateLabels[0] }) })
+  groupReply.observe(event('话题'))
+  const state = groupReply.groups.get('999:100')
+  await tick(60000)
+  assert.equal(requests.length, 0, '概率 0 首拍跳过')
+  assert.equal(state.debt, 1)
+  assert.equal(state.pending.size, 1, '跳过时保留 pending 到下一拍')
+  await tick(60000)
+  assert.equal(requests.length, 0)
+  assert.equal(state.debt, 2)
+  await tick(60000)
+  assert.equal(requests.length, 1, '欠债达上限强制判定一次')
+  assert.equal(state.debt, 0, '强制判定后欠债清零')
+  assert.equal(state.pending.size, 0)
+})
+
+test('G7 静默查看：主动模式下满间隔且无 bot 发言触发一次低优先级判断，默认概率 1 不触发', async t => {
+  Config.groupReplyReplyProbability = 0.5
+  Config.groupReplySilentCheckMinutes = 1
+  t.after(() => { delete Config.groupReplyReplyProbability; delete Config.groupReplySilentCheckMinutes })
+  t.mock.method(Math, 'random', () => 0)
+  decision = async data => ({ text: JSON.stringify({ confidence: 0, candidate: data.candidateLabels[0] }) })
+  groupReply.observe(event('群友的话题'))
+  await tick(60000)
+  assert.equal(requests.length, 1, '有 pending 时正常判断')
+  await tick(60000)
+  assert.equal(requests.length, 2, '静默查看间隔到达后触发')
+  assert.deepEqual(requests[1].data.candidateLabels, ['c1'])
+  assert.equal(requests[1].data.history.find(m => 'candidate' in m).text, '群友的话题')
+  await tick(30000)
+  assert.equal(requests.length, 2, '未再次满间隔不重复触发')
+})
+
+test('G7 静默查看：最近候选已被窗口挤出时也记录查看时刻，不每拍空转', async t => {
+  Config.groupReplyReplyProbability = 0.5
+  Config.groupReplySilentCheckMinutes = 2
+  t.after(() => { delete Config.groupReplyReplyProbability; delete Config.groupReplySilentCheckMinutes })
+  t.mock.method(Math, 'random', () => 0)
+  groupReply.observe(event('最后一条候选'))
+  await tick(60000)
+  const state = groupReply.groups.get('999:100')
+  assert.equal(requests.length, 1)
+  // 20 条 @机器人 消息（窗口下限 20）把候选挤出 history，pending 为空但 lastEventId 失效
+  Config.groupReply.historyCount = 20
+  for (let i = 0; i < 20; i++) groupReply.observe(event(`@机器人${i}`, { atme: true }))
+  assert.ok(!state.history.some(m => m.id === state.lastEventId), '候选条目已被窗口挤出')
+  await tick(120000)
+  assert.equal(requests.length, 1, '无有效候选不调用判断模型')
+  assert.ok(state.lastSilentCheckAt > 0, '空候选的静默查看也要记录查看时刻')
+  const checkedAt = state.lastSilentCheckAt
+  await tick(30000)
+  assert.equal(state.lastSilentCheckAt, checkedAt, '未满间隔的下一个节拍不再重复触发静默查看')
+})
+
+test('G11 默认关闭：waitForMoreMs 未开启时同人连发仍在最后一条后安静 10 秒判断', async () => {
+  decision = async data => ({ text: JSON.stringify({ confidence: 0, candidate: data.candidateLabels[0] }) })
+  groupReply.observe(event('第一句'))
+  await tick(9000)
+  groupReply.observe(event('第二句'))
+  await tick(9999)
+  assert.equal(requests.length, 0, '安静期未满不判断')
+  await tick(1)
+  assert.equal(requests.length, 1, '最后一条活动 + 10 秒安静期到达即判断（与原行为逐毫秒一致）')
+  assert.equal(requests[0].data.history.filter(m => 'candidate' in m)[0].text, '第一句\n第二句', '两条同人消息合并成一个候选')
+})
+
+test('G11 等对方说完：waitForMoreMs>0 时同人连发追加等待，总等待不超过 30 秒上限', async t => {
+  Config.groupReplyWaitForMoreMs = 5000
+  t.after(() => { delete Config.groupReplyWaitForMoreMs })
+  decision = async data => ({ text: JSON.stringify({ confidence: 0, candidate: data.candidateLabels[0] }) })
+  groupReply.observe(event('第一句'))
+  await tick(9000)
+  groupReply.observe(event('第二句'))
+  await tick(20999)
+  assert.equal(requests.length, 0, '同人连发时在安静期外追加等待，未到总上限不判断')
+  await tick(1)
+  assert.equal(requests.length, 1, '自首次活动 30 秒总等待上限到达后进入判断')
+  assert.equal(requests[0].data.history.filter(m => 'candidate' in m)[0].text, '第一句\n第二句')
+})
+
+test('G11 mid-wake：默认关闭不软唤醒；开启后 bot 发言 60 秒内、对方其后发新消息时每分钟最多软唤醒一次', async t => {
+  Config.groupReplyMidWakeEnabled = true
+  t.after(() => { delete Config.groupReplyMidWakeEnabled })
+  let calls = 0
+  decision = async data => {
+    calls++
+    return { text: JSON.stringify({ confidence: calls === 2 ? 0 : 0.8, candidate: data.candidateLabels[0] }) }
+  }
+  // 第一轮：pending 正常判断并回复 → bot 发言（110000）
+  groupReply.observe(event('第一句'))
+  await tick(10000)
+  assert.equal(requests.length, 1)
+  assert.deepEqual(replies, ['第一句'])
+  // 对方在 bot 发言后发新消息；该轮判断模型给 0（不回复），pending 清空后 lastEventAt > lastBotReplyAt
+  await tick(1000)
+  groupReply.observe(event('第二句'))
+  await tick(10000)
+  assert.equal(requests.length, 2, '有 pending 时仍走正常判断，不是软唤醒')
+  assert.deepEqual(replies, ['第一句'], '第二轮模型给 0，不回复')
+  // 下一拍 pending 为空，但 bot 60 秒内发过言且对方消息在其后：软唤醒再判一次
+  await tick(8999)
+  assert.equal(requests.length, 2, 'mid-wake 复用现有调度节拍，不提前触发')
+  await tick(1)
+  assert.equal(requests.length, 3, '软唤醒触发一次判断')
+  assert.deepEqual(replies, ['第一句', '第二句'])
+  // 再往后：已超过每分钟 1 次限额，且 bot 刚发言（窗口重置），不再触发
+  await tick(60000)
+  assert.equal(requests.length, 3, '每分钟最多一次软唤醒')
+})
+
+test('G11 mid-wake：开关关闭时 bot 发言后不会额外软唤醒判断', async () => {
+  let calls = 0
+  decision = async data => {
+    calls++
+    return { text: JSON.stringify({ confidence: calls === 2 ? 0 : 0.8, candidate: data.candidateLabels[0] }) }
+  }
+  groupReply.observe(event('第一句'))
+  await tick(10000)
+  await tick(1000)
+  groupReply.observe(event('第二句'))
+  await tick(10000)
+  assert.equal(requests.length, 2)
+  await tick(60000)
+  assert.equal(requests.length, 2, '未开启 mid-wake 时不会在 pending 为空时再判一次')
+  assert.deepEqual(replies, ['第一句'])
 })

@@ -114,21 +114,75 @@ export function validateEvidence(candidate, evidenceMap = {}, ctx = {}) {
   return { ok: false, reason: `群记忆需要 Bot 主人、群管理公告或至少两名成员支持（当前 ${senders.size} 人）` }
 }
 
+/** 关系标签里的昵称净化：去掉换行/方括号，避免破坏提炼提示词的单行结构 */
+function sanitizePromptName(value) {
+  return String(value ?? '')
+    .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ')
+    .replace(/[[\]]/g, '')
+    .trim()
+    .slice(0, 40)
+}
+
 /**
  * 组装模型输入消息行
+ *
+ * 采集层把 reply/at 存在结构化字段（row.reply = {messageId, userId}、row.at = [QQ]），
+ * 而 prompt.js 已支持渲染 row.replyTo / row.atUsers（[回复 X] / [@X]）。这里做字段适配：
+ * 优先用同一批原文里的 senderName 映射成 `QQ(昵称)`；没有昵称时保留 QQ 本身。
+ * 缺 reply/at 的行输出与旧版逐字段一致（replyTo: null, atUsers: []）。
  * @param {Array<Object>} raws 原文记录
  */
 export function toPromptRows(raws) {
-  return raws.map(r => ({
-    messageId: r.messageId,
-    senderId: r.senderId,
-    senderName: r.senderName,
-    role: r.role,
-    text: r.text,
-    time: r.time,
-    replyTo: null,
-    atUsers: [],
-  }))
+  const list = Array.isArray(raws) ? raws : []
+  // 单次调用的临时映射（O(rows)，随调用结束释放，不做跨调用缓存）
+  const names = new Map()
+  const byMessageId = new Map()
+  for (const r of list) {
+    if (!r) continue
+    const sid = r.senderId === undefined || r.senderId === null ? '' : String(r.senderId)
+    if (sid) {
+      const name = sanitizePromptName(r.senderName)
+      if (name) names.set(sid, name)
+    }
+    if (r.messageId !== undefined && r.messageId !== null) byMessageId.set(String(r.messageId), r)
+  }
+  const formatTarget = (id) => {
+    const sid = String(id ?? '').trim()
+    if (!sid) return ''
+    const name = names.get(sid)
+    return name ? `${sid}(${name})` : sid
+  }
+
+  return list.map(r => {
+    const row = r || {}
+    let replyTo = null
+    if (row.replyTo !== undefined && row.replyTo !== null && row.replyTo !== '') {
+      replyTo = String(row.replyTo)
+    } else if (row.reply && typeof row.reply === 'object') {
+      const reply = row.reply
+      let targetId = reply.userId ?? reply.user_id ?? reply.qq ?? ''
+      if (!targetId && reply.messageId !== undefined && reply.messageId !== null) {
+        const source = byMessageId.get(String(reply.messageId))
+        targetId = source?.senderId ?? ''
+      }
+      if (targetId !== '' && targetId !== null && targetId !== undefined) replyTo = formatTarget(targetId)
+      else if (reply.messageId !== undefined && reply.messageId !== null && reply.messageId !== '') {
+        replyTo = `消息${String(reply.messageId)}`
+      }
+    }
+    const rawAt = Array.isArray(row.at) ? row.at : (Array.isArray(row.atUsers) ? row.atUsers : [])
+    const atUsers = rawAt.map(formatTarget).filter(Boolean)
+    return {
+      messageId: row.messageId,
+      senderId: row.senderId,
+      senderName: row.senderName,
+      role: row.role,
+      text: row.text,
+      time: row.time,
+      replyTo: replyTo || null,
+      atUsers,
+    }
+  })
 }
 
 /**

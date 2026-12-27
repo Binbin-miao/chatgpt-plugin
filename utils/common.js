@@ -12,6 +12,7 @@ import AzureTTS, { supportConfigurations as azureRoleList } from './tts/microsof
 import { translate } from './translate.js'
 import { removeCQCode } from './paimonFuction.js'
 import { collectForwardIds } from './forwardMessage.js'
+import { formatQuotedMessage, formatPreviousMessage } from './quoteContext.js'
 import uploadRecord from './uploadRecord.js'
 import Version from './version.js'
 import fetch, { FormData, fileFromSync } from 'node-fetch'
@@ -711,6 +712,51 @@ export async function getUserReplySetting(e) {
   return userSetting
 }
 
+/** 引用时间统一成毫秒：QQ 事件多为秒级时间戳，已为毫秒的原样保留；非法返回 0 */
+function normalizeQuoteTimeMs(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return n < 1e12 ? n * 1000 : n
+}
+
+/**
+ * G5：查原文存储里被引用消息之前最近 1 条（懒加载、失败静默，只最多取一页）
+ *
+ * @param {object} e 当前消息事件（需带 reply_id）
+ * @param {number} sourceTimeMs 被引用消息的时间（毫秒，可能为 0）
+ * @param {string} groupId 群号
+ * @returns {Promise<{senderNickname?: string, text?: string, atMs?: number}|null>}
+ */
+async function findQuotedPreviousMessage(e, sourceTimeMs, groupId) {
+  try {
+    const { MemoryStore } = await import('./memory/store.js')
+    const store = new MemoryStore()
+    let endSec = sourceTimeMs > 0 ? Math.floor(sourceTimeMs / 1000) : 0
+    if (!endSec) {
+      // 事件没带时间：用被引用消息自己的原文记录补出时间（失败由外层 catch 吞掉）
+      const quotedRows = await store.fetchRawRows(groupId, [String(e.reply_id)])
+      const time = Number(quotedRows?.[0]?.time)
+      if (Number.isFinite(time) && time > 0) endSec = Math.floor(time)
+    }
+    if (!endSec) return null
+    const { rows } = await store.getRecentRawMessagesPage(groupId, endSec, 0, 5)
+    if (!Array.isArray(rows) || rows.length === 0) return null
+    const quotedId = String(e.reply_id)
+    const usable = row => row && String(row.messageId ?? '') !== quotedId && String(row.text ?? '').trim()
+    const quotedIndex = rows.findIndex(row => String(row?.messageId ?? '') === quotedId)
+    // 原文页按时间倒序：被引用消息的下一行就是它前面最近的一条
+    const candidate = (quotedIndex >= 0 ? rows.slice(quotedIndex + 1) : rows).find(usable)
+    if (!candidate) return null
+    return {
+      senderNickname: candidate.senderName,
+      text: candidate.text,
+      atMs: Number(candidate.time) > 0 ? Number(candidate.time) * 1000 : 0,
+    }
+  } catch {
+    return null
+  }
+}
+
 /**
  * @description: 处理引用消息：获取引用的图片、视频和文本
  * 图片放入 e.img (优先级: e.source.img > e.img)
@@ -760,6 +806,8 @@ export async function parseSourceImg(e, alsoGetAtAvatar = true) {
     let get_File = [] // [新增] 用于存储文件消息
     let senderNickname = '' // 存储发送者昵称
     let senderUser_id = '' // 存储发送者昵称
+    // G5：被引用消息的时间（优先事件自带的 time，没有就不加时间前缀）
+    let sourceTimeMs = normalizeQuoteTimeMs(e.source?.time)
 
     // 获取发送者昵称
     if (e.reply_id) {
@@ -767,6 +815,8 @@ export async function parseSourceImg(e, alsoGetAtAvatar = true) {
         const replyObj = await e.getReply(e.reply_id)
         senderNickname = replyObj.sender?.card || replyObj.sender?.nickname
         senderUser_id = replyObj.sender?.user_id;
+        const replyTimeMs = normalizeQuoteTimeMs(replyObj.time)
+        if (replyTimeMs) sourceTimeMs = replyTimeMs
       } catch (error) {
         logger.error('[派蒙chatgpt插件]获取回复消息发送者信息失败:', error)
       }
@@ -829,15 +879,29 @@ export async function parseSourceImg(e, alsoGetAtAvatar = true) {
       e.sourceForwards = forwardIds
     }
     if (text.length > 0) {
-      // 如果有发送者昵称,添加到引用文本前,使用markdown引用格式
-      const lines = text.join('\n').split('\n');
-      const quotedLines = lines.map(line => `> ${line}`).join('\n');
-      e.sourceMsg = senderNickname ?
-        `> ##### ${senderNickname}：\n> ---\n${quotedLines}` :
-        quotedLines;
+      // 如果有发送者昵称,添加到引用文本前,使用markdown引用格式（G5：有时间字段则加 [HH:mm]）
+      let quoted = formatQuotedMessage({ senderNickname, sourceTimeMs, lines: text })
+      // G5 可选：引用旧消息时补被引用消息之前最近 1 条（默认关；只补本轮请求，失败静默）
+      if (quoted && Config.quoteContextPrevEnabled === true && e.reply_id && e.isGroup) {
+        const groupId = String(e.group_id ?? e.group?.group_id ?? '')
+        if (groupId) {
+          const previous = await findQuotedPreviousMessage(e, sourceTimeMs, groupId)
+          const prevBlock = previous ? formatPreviousMessage(previous) : ''
+          if (prevBlock) quoted = `${quoted}\n${prevBlock}`
+        }
+      }
+      if (quoted) e.sourceMsg = quoted
+      else {
+        // 兼容旧语义：纯空行文本仍生成纯引用行
+        const lines = text.join('\n').split('\n');
+        const quotedLines = lines.map(line => `> ${line}`).join('\n');
+        e.sourceMsg = senderNickname ?
+          `> ##### ${senderNickname}：\n> ---\n${quotedLines}` :
+          quotedLines;
+      }
     }
     // 收集引用消息的 message_id
-    e.source_message_id = e.reply_id || e.source.seq || e.source.time;
+    e.source_message_id = e.reply_id || e.source?.seq || e.source?.time;
     // 收集引用者信息
     if (senderNickname) {
       e.senderNickname = senderNickname;

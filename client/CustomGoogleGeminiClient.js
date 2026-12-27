@@ -9,6 +9,8 @@ import { syncInnerOs } from '../utils/innerOs.js';
 import { fetchWithConnectionRetry } from '../utils/network-retry.js'
 import { redactArgsForLog } from '../utils/toolArgRedaction.js'
 import { buildGeminiInlineParts, pickMediaList } from '../utils/visionPayload.js'
+import { computeCachePrefixHash, isCachePrefixStatsEnabled, recordCachePrefixSample } from '../utils/cachePrefixStats.js'
+import { createToolCallGuard, limitToolResult, resolveToolName } from '../utils/toolCallPolicy.js'
 
 const BASEURL = 'https://generativelanguage.googleapis.com'
 
@@ -139,6 +141,8 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
         calledTools: []
       };
     }
+    // 同参数重复调用守卫：递归工具轮共用同一个实例（opt.toolGuard 由上层透传）
+    const toolGuard = opt.toolGuard || createToolCallGuard()
     let history = await this.getHistory(opt.parentMessageId)
 
     let maxHistory = 0
@@ -403,6 +407,24 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
           ? ''
           : ` | 缓存命中(${cacheReadTokens}, ${cacheHitRate.toFixed(1)}%)`;
         logger.info(`[Chatgpt][Gemini]${this.providerName ? `[${this.providerName}]` : ''} 输入Token(${numTokens})${maxTokens ? ` | 回复上限(${maxTokens})` : ''} | 回答Token(${outTokens})${reasoningInfo} | 累计Token(${totalTokenCount})${cacheReadInfo}`);
+        if (isCachePrefixStatsEnabled()) {
+          // 稳定前缀取 system_instruction + tools；contents 含本轮群聊环境/消息，不进哈希
+          const { prefixHash, prefixKnown } = computeCachePrefixHash({
+            model: modelToUse,
+            system: body.system_instruction,
+            tools: body.tools
+          });
+          recordCachePrefixSample({
+            prefixHash,
+            prefixKnown,
+            model: modelToUse,
+            read: cacheReadTokens,
+            write: 0,
+            input: cacheableInputTokens,
+            output: outTokens,
+            sessionKey: opt.conversationId || opt.conversationKey || opt.promptCacheKey
+          });
+        }
       }
     } catch (err) {
       logger.info(`[Chatgpt][Gemini] 打印 Token 日志失败: ${err.message}`);
@@ -489,7 +511,9 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
         const funcName = fc.name
         logger.info(`[Chatgpt][Gemini][工具调用][${funcName}]: ${JSON.stringify(fc.args || {})}`)
         const toolArgsForForward = _.cloneDeep(fc.args || {})
-        let chosenTool = this.tools.find(t => t.name === funcName)
+        const resolvedName = resolveToolName(funcName, this.tools.map(t => t.name))
+        if (resolvedName !== funcName) logger.info(`[Chatgpt][Gemini][工具名修复] ${funcName} -> ${resolvedName}`)
+        let chosenTool = this.tools.find(t => t.name === resolvedName)
         /**
          * @type {FunctionResponse}
          */
@@ -510,7 +534,11 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
           functionResponse.thoughtSignature = fc.thoughtSignature
         }
 
-        if (!chosenTool) {
+        const guard = toolGuard.check(resolvedName, toolArgsForForward)
+        if (guard.blocked) {
+          functionResponse.response.content = guard.message
+          logger.warn(`[Chatgpt][Gemini][工具熔断][${resolvedName}]: ${guard.message}`)
+        } else if (!chosenTool) {
           // 根本没有这个工具！
           logger.warn(`Function ${funcName} not found.`)
           functionResponse.response.content = {
@@ -541,11 +569,12 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
             }
           }
         }
+        functionResponse.response.content = limitToolResult(functionResponse.response.content, Config.toolResultMaxChars)
         toolForwardRecords.push({
           platform: 'Gemini',
           round: opt.toolChain.depth + 1,
-          name: funcName,
-          args: redactArgsForLog(funcName, toolArgsForForward),
+          name: resolvedName,
+          args: redactArgsForLog(resolvedName, toolArgsForForward),
           result: functionResponse.response.content
         })
         fcResults.push(functionResponse)
@@ -553,8 +582,10 @@ export class CustomGoogleGeminiClient extends GoogleGeminiClient {
       sendToolCallForwardMsg(this.e, toolForwardRecords, 'Gemini工具调用与返回')
       // 工具回调轮不携带媒体：摘掉 media/medias 避免把整段 base64 复制进递归调用；
       // 本轮原始内容必须带下去，它用于回填到最初那一轮，与回调轮本身无关
-      const { media: _media, medias: _medias, ...optWithoutMedia } = opt
+      // toolGuard 也要摘出来单独传引用：cloneDeep 会复制 Map，递归里计数就对不上了。
+      const { media: _media, medias: _medias, toolGuard: _toolGuard, ...optWithoutMedia } = opt
       let responseOpt = _.cloneDeep(optWithoutMedia)
+      responseOpt.toolGuard = toolGuard
       if (turnParts) responseOpt.turnParts = turnParts
       responseOpt.parentMessageId = idModel
       responseOpt.functionResponse = fcResults

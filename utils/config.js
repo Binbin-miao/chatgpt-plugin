@@ -250,6 +250,9 @@ const defaultConfig = {
   forwardToolCallResult: false,
   forwardToolRoundText: true,
   llm_maxToolRounds: 3,
+  // 工具按需激活（取值 'off' | 'on'）：开启后非核心工具要等模型先在当前会话按组激活才注册，
+  // 减少每轮随请求发送的工具 schema token；激活表只在进程内存，最多 500 条会话 / 30 分钟过期。
+  toolActivationMode: 'off',
   trssBotUin: '',
   geminiKey: '',
   // geminiKeyArr: '',
@@ -274,6 +277,13 @@ const defaultConfig = {
   enableMd: false, // 第三方md，非QQBot。需要适配器实现segment.markdown和segment.button方可使用，否则不建议开启，会造成各种错误
   enableToolbox: false, // 默认关闭工具箱节省占用和加速启动
   groupReply: normalizeGroupReplyConfig(),
+  // 群聊自主回复的全局判定参数（每群的 debounceSeconds / enthusiasm 仍在 groupReply.groupTuning 里）。
+  // 默认值都与原先行为等价，单独改其中一项不会影响其它判断逻辑。
+  groupReplyReplyProbability: 1, // 0~1，每轮判断前掷骰，小于该值才评估；1 = 总是评估（保持现状）
+  groupReplyMaxDebt: 2, // 欠债上限：连续跳过评估的次数上限，达到后强制评估一次并清零
+  groupReplySilentCheckMinutes: 30, // 静默查看间隔（分钟）：仅 probability < 1 时生效，长时间无 Bot 发言时触发一次低优先级判断
+  groupReplyColdStreak: 2, // 连续冷场次数阈值：Bot 发言后连续多少个周期无人接话，就跳过下一轮判断
+  groupReplyMergeWindowMs: 10000, // 同人连续消息合并窗口（毫秒），0 = 关闭合并
   avatarReply: normalizeAvatarReplyConfig(),
   // 思考过程转发
   forwardReasoning: true,
@@ -372,6 +382,15 @@ const defaultConfig = {
   // prompt_cache_retention：交给支持的上游把前缀缓存保留更久（OpenAI 取值 in_memory / 24h）。
   // 默认 24h，避免「隔几分钟才有人说话」的群每次都重新写缓存；填 "" 可关闭。
   promptCacheRetention: '24h',
+  // Claude 历史断点的 TTL：5m 默认；1h 写入费更贵（2x），适合群聊间隔常超过 5 分钟的场景。
+  // 第三方 Anthropic 兼容端点不认 ttl 时，客户端会自动去掉 ttl 重试并记住该通道。
+  claudePromptCacheTtl: '5m',
+  // 缓存前缀统计：默认关闭；仅进程内存统计（不落盘、不写 Redis），最多 200 个前缀键 / 6 小时过期，
+  // 常驻约 40KB。开启后可用 #缓存统计 查看命中率，详情见 utils/cachePrefixStats.js。
+  cachePrefixStatsEnabled: false,
+  // 工具结果回填给模型的字符上限：超限保留头 70% + 尾 30%，中间写明截断信息；
+  // 只影响回填模型的内容，合并转发与落库仍用原始结果。0 表示不限制。
+  toolResultMaxChars: 12000,
   reasoningEffort: "",
   geminiThinkingLevel: "",
   TTSAudio_Tool: false,
@@ -401,6 +420,99 @@ const defaultConfig = {
   // 非 0 说明已经切成 file，但最后一段只存在于 Redis 的新原文还没补进文件；
   // 进程若在补迁途中被杀，就靠这个标记在下次启动时自愈，否则那批消息会随 Redis TTL 无声消失。
   memoryStorageTailPendingAt: 0,
+
+  // ===== Batch 2（P1-A）：情感 / 记忆增强 / 群聊黑话与风格 / 表情池 =====
+  // 情感：跨轮情绪状态写 Redis（每轮 1 读 1 写，TTL 1800s，约 60B）；准则/提示为纯常量或纯规则
+  emotionStateEnabled: true, // 跨轮情绪状态与隐藏情绪标签协议（稳定 system 提示 + Redis 状态）
+  emotionGuidelineEnabled: true, // 人设层情绪回应准则（稳定 system 常量，无动态内容）
+  adaptiveReplyDelayEnabled: true, // 分段回复按情绪/段长调整间隔（纯函数，无额外资源）
+  userEmotionHintEnabled: true, // 用户情绪轻量规则识别（纯词表，无 LLM、无 IO）
+  // 记忆：增量提炼/摘要/embedding 均默认关闭，开启后会产生 LLM 或外部 HTTP 调用
+  memoryIncrementalExtractEnabled: false, // 当天增量提炼；开启后每个已结束时间段产生 LLM 提炼调用
+  memoryIncrementalIntervalMinutes: 120, // 增量窗口分钟数（对齐当日时间段）
+  memoryIncrementalMinRows: 200, // 窗口内原文行数低于该值且未到间隔时跳过
+  memoryHistorySummaryEnabled: false, // 对话历史 LLM 摘要压缩；开启后每超过 30 条触发一次 LLM 摘要
+  memoryHistorySummaryMaxChars: 1200, // 摘要最大字符数
+  memoryEmbeddingEnabled: false, // 向量混合召回；需要外部 embedding 服务（内存缓存默认约 1.8MB / 上限 3MB）
+  memoryEmbeddingBaseUrl: '', // embedding 服务地址；留空时不发起请求
+  memoryEmbeddingApiKey: '', // embedding 服务密钥（可空）
+  memoryEmbeddingModel: 'text-embedding-3-small', // embedding 模型名
+  memoryEmbeddingTimeoutMs: 8000, // 单批 embedding 请求超时毫秒
+  memoryEmbeddingCacheMax: 300, // 向量缓存条数上限（按 1536 维 float32 估算约 6KB/条，300 条约 1.8MB，硬上限 500 约 3MB）
+  // 群聊：黑话学习（LLM 提炼）与女娲风格运行时（只读蒸馏产物），持久化 Redis TTL 30 天
+  groupJargonEnabled: false, // 群黑话/新词学习与注入；开启后按间隔产生 LLM 提炼调用
+  groupJargonLearnIntervalMessages: 100, // 群消息计数达到该值触发一次黑话学习（默认 100）
+  groupStyleRuntimeEnabled: false, // 女娲蒸馏风格运行时注入（只读磁盘产物，无 LLM 调用）
+  // 表情池：自动收集写磁盘（上限 50MB / 单图 5MB / 每情绪 100 张），无常驻内存
+  stickerAutoCollectEnabled: false, // 群图片自动收进表情池；开启后注册 sendSticker 工具
+  stickerPoolMaxPerEmotion: 100, // 每个情绪目录最大张数（硬上限 100）
+  stickerPoolVlmLabelEnabled: false, // 高资源：每张新图一次外部视觉模型调用，默认关闭
+
+  // ===== Batch 3（P1-B）：群聊增强 / 知识库自动召回 =====
+  // 群规则常驻：随群记录快照一起冻结/缓存（最多 3 条且 ≤300 字），仅在快照重建时查一次，
+  // 不新增常驻大对象；需要记忆总开关 enableMemory 开启且有本群公共规则记忆。
+  groupRulesResident: true,
+  // 群触发收紧：@了别人且未叫 bot 名字/别名时不触发；默认关，行为与原先一致。
+  groupStrictTrigger: false,
+  // Bot 别名表（≤10 个）：空数组 = 只用 tts_First_person；纯配置无额外内存。
+  groupTriggerAliases: [],
+  // 群聊同人连发合并窗口（毫秒）：0 = 关闭；开启后单例去抖器 ≤200 key、每批 ≤5 条、
+  // 最大等待 2500ms、定时器 unref，无定时器泄漏。
+  messageDebounceMs: 0,
+  // 引用消息补前一条上下文：默认关；开启后有 reply_id 时按原文存储读最近 1 条（≤120 字）。
+  quoteContextPrevEnabled: false,
+  // 会话忙时新消息排队：默认关；开启后每 scope ≤5 条、TTL 300s、最多 200 会话，纯内存，
+  // 最坏约 1.6MB，随下一位持锁者释放后处理一次。
+  queuedMessagesEnabled: false,
+  // 全局并发（不同会话之间可同时请求模型）：默认 4 路；2 核 2G 下配合单次 2–18 秒响应约 13–40 轮/分钟。
+  // 同会话仍严格单飞（会话锁 + 排队合并），不会并发写同一份历史。1 = 退回原串行行为。
+  chatMaxConcurrentRequests: 4,
+  // 正常回复抢不到并发名额时的等待上限（毫秒）：默认 30s；超时回一句「消息有点多」并放弃本轮。
+  // 自主回复（群聊自发插话）不等待，抢不到直接跳过；排队消息重放同样最多等这么久以免被丢。
+  chatConcurrencyWaitMs: 30000,
+  // AnythingLLM 自动召回：默认关；开启后每条触发消息最多 1 次外部 HTTP（超时 5000ms），
+  // 结果只进本轮请求（≤1200 字），高资源。
+  anythingllm_autoRecall: false,
+  knowledgeAutoRecallTimeoutMs: 5000,
+
+  // ===== Batch 4（P2）：全部默认关闭，高资源项在注释标明 =====
+  // M7 跨群复现提升：只响应主人指令「#跨群记忆提升」（dry-run）/「#跨群记忆提升 确认」，
+  // 无后台扫描、无定时器；读该主人 user_group 记忆（有界 ≤1000 条）做分组比较。
+  crossGroupPromotionMinGroups: 2, // 同一条事实至少在几个不同群的 user_group 记忆里出现才建议升级（最小 2）
+  // M12+E8 关系画像 / 关系温度：纯规则，无 LLM；开启后每轮按用户读 ≤20 条 user 事实并拼 ≤160 字提示
+  // （只进本轮请求临时块，不写历史）；关闭时零读零调用。
+  relationshipProfileEnabled: false,
+  // E9 语音转文字（高资源：外部 ASR HTTP）：默认关闭；需同时填 sttBaseUrl 与 sttApiKey；
+  // 音频 ≤5MB（模块默认上限），单次超时 20s；关闭时零 import 零调用。
+  sttEnabled: false,
+  sttBaseUrl: '', // OpenAI 兼容的 /audio/transcriptions 服务基址，留空不发起请求
+  sttApiKey: '', // 语音转写服务密钥
+  sttModel: 'whisper-1', // 转写模型名
+  sttTimeoutMs: 20000, // 单次转写/下载超时毫秒（上限 120000）
+  // G11 等对方说完 / mid-wake 软唤醒：默认 0/false 与现状逐毫秒等价；复用 groupReply 现有调度，不新增定时器。
+  groupReplyWaitForMoreMs: 0, // 同一人连续发言时在静默窗口外再多等多久（毫秒）；0 = 关闭
+  groupReplyMidWakeEnabled: false, // Bot 刚发过言、对方在其后发新消息（非 @）时允许软唤醒一次判断（每分钟 1 次）
+  // G12 群观察笔记：开启后注册 groupNotes 工具并在群聊本轮临时块注入（≤600 字）；
+  // Redis 每群 ≤10 条、单条 ≤200 字、总 ≤1200 字、TTL 30 天。
+  groupNotesEnabled: false,
+  // G14 群话题检索：开启后注册 searchGroupTopics 工具（仅群聊可用）；按需读最近 ≤300 条原文与 ≤200 条群记忆，无常驻缓存。
+  groupTopicSearchEnabled: false,
+  // X3 模型负载均衡：开启后同协议同模型有 ≥2 个健康条目时按占用/健康选路并占位；
+  // 进程内租约表上限 500 条、TTL 2 分钟，无定时器；关闭时请求路径与原先一致。
+  providerLoadBalanceEnabled: false,
+
+  // 工作代理（仅 Bot 主人；原「服务器运维智能体」升级版：服务器运维 + 办公干活 + 文件/网页/脚本）
+  // 入口：主人在对话里直接提需求，主 bot 调用 work_agent 工具转交给工作代理自主执行。
+  // 可用条件：总开关 + 智能模式 + 主人身份 + 场景（群聊需单独放开）；固定全权执行，仅硬拒命令会被拒绝。
+  enableServerOps: false, // 总开关：关闭时主模型看不到 work_agent 工具，子代理也会拒绝执行
+  serverOpsAllowGroup: false, // 是否允许主人在群聊中使用工作代理（默认仅私聊，避免群内误触与工具前缀分叉）
+  workAgentProviderId: '', // 工作代理使用的模型供应商 ID（锅巴里选）；留空跟随全局默认对话模型
+  workAgentMaxSteps: 10, // 工作代理单次任务最多执行步数（1–20；步数越多消耗的 token 越多）
+  serverOpsWorkdir: '', // 默认工作目录，空 = 进程当前目录
+  serverOpsTimeoutSeconds: 30, // 单条 shell 命令默认超时秒数（1–300）
+  serverOpsMaxOutputChars: 16000, // 回填模型与网页抓取的输出字符上限（≥1000）
+  serverOpsAuditRetentionDays: 30, // 审计日志保留天数（≥1）
+  serverOpsRedactSecrets: true, // 输出/命令/审计统一脱敏
 
   // MCP 协议配置
   enableMcp: false, // 是否启用通用的 MCP 协议

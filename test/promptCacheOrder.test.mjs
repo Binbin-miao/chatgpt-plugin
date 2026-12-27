@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import test from 'node:test'
 import { Config } from '../utils/config.js'
-import { assembleStableSystem, assembleTurnContext, buildDynamicSystemSuffix, mergeSystemPrompt } from '../model/promptPlan.js'
+import { EMOTION_GUIDELINE, EMOTION_PROMPT_HINT, assembleStableSystem, assembleTurnContext, buildDynamicSystemSuffix, mergeSystemPrompt } from '../model/promptPlan.js'
 
 const core = fs.readFileSync(new URL('../model/core.js', import.meta.url), 'utf8')
 const promptPlan = fs.readFileSync(new URL('../model/promptPlan.js', import.meta.url), 'utf8')
@@ -78,11 +78,15 @@ test('Claude 分支把稳定段长度交给客户端', () => {
 })
 
 test('Claude 客户端的缓存断点按稳定段切分，而不是打在整段末尾', () => {
-  assert.ok(claudeClient.includes("cache_control: { type: 'ephemeral' }"), '缺少 cache_control 断点')
+  assert.ok(claudeClient.includes('cacheControlOf()'), '缺少 cache_control 断点')
   assert.ok(claudeClient.includes('systemStableLength'), '断点没有按稳定段长度切分')
   assert.ok(
     claudeClient.includes('text.slice(0, stableLength)'),
     '稳定段没有单独切出来做断点'
+  )
+  assert.ok(
+    claudeClient.includes('attachRollingCacheBreakpoints(messages'),
+    '历史断点没有走滚动断点模块'
   )
 })
 
@@ -242,7 +246,12 @@ test('promptPlan 纯模块：无 import 依赖，行为由注入的 cfg 控制',
     sender: { card: '', nickname: '派蒙', user_id: 1, sex: 'm', age: '1', area: '', role: 'member', title: '' },
     group_id: 0
   }
-  assert.equal(mergeSystemPrompt('base', e, {}), 'base')
+  // E3/E4 两个情绪开关默认开启；关闭时必须逐字节回到原样
+  assert.equal(
+    mergeSystemPrompt('base', e, { emotionStateEnabled: false, emotionGuidelineEnabled: false }),
+    'base',
+    '两个情绪开关关闭时 mergeSystemPrompt 必须逐字节保持原样'
+  )
   assert.ok(
     mergeSystemPrompt('base', e, { isProcessCQAtCode: true }).includes('[CQ:at,id='),
     'mergeSystemPrompt 必须受注入 cfg 开关控制'
@@ -259,4 +268,36 @@ test('promptPlan 纯模块：无 import 依赖，行为由注入的 cfg 控制',
     cfg: { getCurrentTime: true }
   })
   assert.ok(turnContext.includes('Current time:'), 'assembleTurnContext 必须把 cfg 透传给动态段')
+})
+
+test('E3/E4 情绪提示只进稳定 system：默认开启、可单独关闭、重复调用逐字节不变', () => {
+  const e = {
+    sender: { card: '', nickname: '派蒙', user_id: 1, sex: 'm', age: '1', area: '', role: 'member', title: '' },
+    group_id: 0
+  }
+  const defaultSystem = mergeSystemPrompt('base', e, {})
+  assert.ok(defaultSystem.includes(EMOTION_GUIDELINE), '默认应追加情绪回应准则（E4）')
+  assert.ok(defaultSystem.includes(EMOTION_PROMPT_HINT), '默认应追加隐藏情绪标签协议（E3）')
+  assert.equal(mergeSystemPrompt('base', e, {}), defaultSystem, '重复调用必须逐字节稳定（无时间/随机）')
+  assert.equal(
+    mergeSystemPrompt('base', e, { emotionGuidelineEnabled: false }),
+    `base\n${EMOTION_PROMPT_HINT}`,
+    '关闭情绪准则只去掉准则，标签协议保留'
+  )
+  assert.equal(
+    mergeSystemPrompt('base', e, { emotionStateEnabled: false }),
+    `base\n${EMOTION_GUIDELINE}`,
+    '关闭情绪标签协议只去掉标签段，准则保留'
+  )
+  assert.equal(
+    mergeSystemPrompt('base', e, { emotionGuidelineEnabled: false, emotionStateEnabled: false }),
+    'base',
+    '两个开关都关闭时严格回到原样'
+  )
+  // 注入真实配置（未保存过这两个字段 → undefined → 取默认开启），仍然不引入每轮可变内容
+  const realCfg = Config.getConfig()
+  const injected = mergeSystemPrompt('base', e, realCfg)
+  assert.ok(injected.includes(EMOTION_GUIDELINE) && injected.includes(EMOTION_PROMPT_HINT))
+  assert.equal(injected.includes('Current time'), false, '稳定段不得混入当前时间')
+  assert.equal(injected.includes('Conversation timeline'), false, '稳定段不得混入对话时间线')
 })

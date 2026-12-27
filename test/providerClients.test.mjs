@@ -359,7 +359,7 @@ test('Gemini 工具轮独白重归类为 thinking，不作为工具轮回复外�
   assert.deepEqual(replies, [])
 })
 
-test('Claude 历史在上一轮最后一条消息打缓存断点，不挂在本次消息上，也不污染落库历史', async () => {
+test('Claude 历史在最近 3 条稳定消息上挂滚动断点，不挂在本次消息上，也不污染落库历史', async () => {
   const history = createAttemptHistory('claude')
   const bodies = []
   const client = new ClaudeAPIClient({
@@ -382,17 +382,14 @@ test('Claude 历史在上一轮最后一条消息打缓存断点，不挂在本�
     assert.equal(JSON.stringify(body.messages.at(-1)).includes('cache_control'), false, `第${turn}轮本轮消息不得挂断点`)
     assert.ok(JSON.stringify(body).split('"cache_control"').length - 1 <= 4, '断点总数不得超过 Anthropic 上限 4')
     const messageBreakpoints = JSON.stringify(body.messages).split('"cache_control"').length - 1
-    if (turn === 1) {
-      assert.equal(body.messages.length, 1)
-      assert.equal(messageBreakpoints, 0, '只有一条本轮消息时不得乱挂断点')
-    } else {
-      assert.equal(messageBreakpoints, 1, `第${turn}轮应只在历史尾部挂 1 个断点`)
+    assert.equal(messageBreakpoints, Math.min(2 * (turn - 1), 3), `第${turn}轮历史断点数应为 min(历史消息数, 3)`)
+    if (turn > 1) {
       const previous = body.messages.at(-2)
       assert.equal(previous.role, 'assistant')
       assert.deepEqual(previous.content.at(-1), { type: 'text', text: `回答${turn - 1}`, cache_control: { type: 'ephemeral' } })
-      for (const message of body.messages.slice(0, -2)) {
-        assert.equal(JSON.stringify(message).includes('cache_control'), false)
-      }
+    }
+    for (const message of body.messages.slice(0, Math.max(0, body.messages.length - 4))) {
+      assert.equal(JSON.stringify(message).includes('cache_control'), false)
     }
   }
   const storedAssistant = await history.getMessageById(parentMessageId)
@@ -401,7 +398,7 @@ test('Claude 历史在上一轮最后一条消息打缓存断点，不挂在本�
   assert.equal(storedUser.content.some(block => block.cache_control), false, '落库用户消息不得带 cache_control')
 })
 
-test('Claude 历史尾部只有 tool_use / tool_result 时不挂断点，不破坏工具配对', async () => {
+test('Claude 纯工具轮把断点挂在 tool_use / tool_result 上，不破坏工具配对', async () => {
   const history = createAttemptHistory('claude')
   let body
   const client = new ClaudeAPIClient({
@@ -417,8 +414,11 @@ test('Claude 历史尾部只有 tool_use / tool_result 时不挂断点，不破�
     { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: '结果' }] }
   ]
   await client._createMessage(toolResult, {}, 'AUTO')
-  assert.deepEqual(body.messages, toolResult, '没有可挂的 text 块时应跳过，tool_use / tool_result 结构不得被改写')
-  assert.equal(JSON.stringify(body.messages).includes('cache_control'), false)
+  assert.equal(body.messages.at(-1).content[0].cache_control, undefined, '本轮 tool_result 不挂断点')
+  assert.equal(body.messages[1].content[0].cache_control.type, 'ephemeral', 'assistant tool_use 应挂断点')
+  assert.equal(body.messages[1].content[0].id, 'tu_1', '工具配对字段不得被改写')
+  assert.equal(body.messages[0].content[0].cache_control.type, 'ephemeral', '更早的 user 文本也应挂断点')
+  assert.equal(toolResult[1].content[0].cache_control, undefined, '不得原地修改调用方 content 数组')
 
   const withText = [
     { role: 'user', content: '查一下' },
@@ -427,12 +427,83 @@ test('Claude 历史尾部只有 tool_use / tool_result 时不挂断点，不破�
   ]
   await client._createMessage(withText, {}, 'AUTO')
   assert.deepEqual(body.messages[1].content, [
-    { type: 'text', text: '我先查一下', cache_control: { type: 'ephemeral' } },
-    { type: 'tool_use', id: 'tu_1', name: 'lookup', input: {} }
+    { type: 'text', text: '我先查一下' },
+    { type: 'tool_use', id: 'tu_1', name: 'lookup', input: {}, cache_control: { type: 'ephemeral' } }
   ])
+  assert.equal(body.messages[0].content[0].cache_control.type, 'ephemeral', '更早的 user 文本也应挂断点')
   assert.equal(withText[0].content, '查一下', '请求副本不得把调用方的字符串 content 改写成数组')
   assert.equal(withText[1].content[0].cache_control, undefined, '不得原地修改调用方 content 数组')
   assert.equal(withText[1].content[1].cache_control, undefined)
+})
+
+test('Claude 1h 缓存 TTL 被上游 400 拒绝时去掉 ttl 重试，并记住该通道后续不再发送', async () => {
+  const history = createAttemptHistory('claude')
+  const bodies = []
+  const client = new ClaudeAPIClient({
+    key: 'fixture-key', model: 'ttl-fixture-model', baseUrl: 'https://ttl-fixture.invalid', config: Config, ...history,
+    fetch: async (url, options) => {
+      const body = JSON.parse(options.body)
+      bodies.push(body)
+      const hasTtl = JSON.stringify(body).includes('"ttl"')
+      if (hasTtl) {
+        return new Response(JSON.stringify({ error: { message: 'cache_control.ttl is not supported' } }), { status: 400 })
+      }
+      return Response.json({ role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '完成' }] })
+    }
+  })
+  const messages = [
+    { role: 'user', content: 'u1' },
+    { role: 'assistant', content: 'a1' },
+    { role: 'user', content: '本轮' }
+  ]
+  await client._createMessage(messages, { system: '稳定系统', cacheTtl: '1h' }, 'AUTO')
+  assert.equal(bodies.length, 2, '400 后应去掉 ttl 重试一次')
+  assert.ok(JSON.stringify(bodies[0]).includes('"ttl":"1h"'), '首次请求应带 1h TTL')
+  assert.equal(JSON.stringify(bodies[1]).includes('"ttl"'), false, '重试请求不得再带 ttl')
+  assert.equal(bodies[1].system[0].cache_control.type, 'ephemeral')
+  assert.ok(bodies[1].messages.some(message => JSON.stringify(message).includes('cache_control')), '降级只去 ttl，断点仍保留')
+
+  await client._createMessage(messages, { system: '稳定系统', cacheTtl: '1h' }, 'AUTO')
+  assert.equal(bodies.length, 3, '记住通道后第二次只发一次请求')
+  assert.equal(JSON.stringify(bodies[2]).includes('"ttl"'), false, '后续请求不再发送 ttl')
+})
+
+test('Claude 工具轮：超长结果按预算截断回填，同参第 3 次调用被熔断且不再执行', async () => {
+  const history = createAttemptHistory('claude')
+  const bodies = []
+  let toolCalls = 0
+  let modelCalls = 0
+  const client = new ClaudeAPIClient({
+    key: 'fixture-key', model: 'fixture-model', config: Config, ...history,
+    fetch: async (url, options) => {
+      bodies.push(JSON.parse(options.body))
+      modelCalls++
+      if (modelCalls <= 3) {
+        return Response.json({
+          role: 'assistant',
+          stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: `tu_${modelCalls}`, name: 'lookup', input: { q: 'same' } }]
+        })
+      }
+      return Response.json({ role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: '查完了' }] })
+    }
+  })
+  client.addTools([{
+    name: 'lookup',
+    function: () => ({ name: 'lookup', description: '查询', parameters: { type: 'object', properties: { q: { type: 'string' } } } }),
+    func: async () => {
+      toolCalls++
+      return 'x'.repeat(20000)
+    }
+  }])
+  const result = await client.sendMessage('查一下', {})
+  assert.equal(result.text, '查完了')
+  assert.equal(toolCalls, 2, '同参第 3 次调用不得再执行')
+  const firstToolResult = bodies[1].messages.at(-1).content[0]
+  assert.match(firstToolResult.content, /工具结果过长，已截断：原始 20000 字符/)
+  const thirdToolResult = bodies[3].messages.at(-1).content[0]
+  assert.match(thirdToolResult.content, /已重复 2 次，已熔断/)
+  assert.equal(thirdToolResult.tool_use_id, 'tu_3')
 })
 
 test('Claude 工具轮文本立即单独外发，思考跨轮并入 thinking_text', async () => {
