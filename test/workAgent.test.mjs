@@ -46,6 +46,7 @@ function reset(script = []) {
 test('WORK_AGENT_MAIN_PROMPT：固定静态文本，要求通过 work_agent 转交', () => {
   assert.match(WORK_AGENT_MAIN_PROMPT, /work_agent/)
   assert.match(WORK_AGENT_MAIN_PROMPT, /工作代理/)
+  assert.match(WORK_AGENT_MAIN_PROMPT, /reachedMaxSteps=true/, '步数上限时要求如实转述进度')
   assert.ok(!WORK_AGENT_MAIN_PROMPT.includes('undefined'))
 })
 
@@ -102,6 +103,7 @@ test('runWorkAgent：工具调用 → 结果回填 → final 汇总（注入 llm
   assert.equal(result.ok, true)
   assert.equal(result.reply, '磁盘使用率 42%，健康。')
   assert.equal(result.steps, 1)
+  assert.equal(result.reachedMaxSteps, false)
   assert.equal(executed.length, 1)
   assert.equal(executed[0].tool, 'shell')
   assert.equal(executed[0].isMaster, true)
@@ -135,6 +137,7 @@ test('runWorkAgent：未知工具提示后继续，达到最大步数请求 fina
   assert.equal(result.ok, true)
   assert.match(result.reply, /步数上限/)
   assert.equal(result.steps, 2)
+  assert.equal(result.reachedMaxSteps, true, '达到步数上限收尾时必须标记 reachedMaxSteps')
 })
 
 test('runWorkAgent：模型异常被脱敏并返回失败，不向外抛', async () => {

@@ -79,8 +79,9 @@
     "test:command-map": "node --test --test-force-exit test/commandMap.test.mjs test/commandLookupTool.test.mjs test/commandRunTool.test.mjs",
     "test:chat": "node --experimental-test-module-mocks --test --test-force-exit test/conversationKey.test.mjs test/conversationMigration.test.mjs test/conversationFallback.test.mjs test/sessionProvider.test.mjs test/firstPersonCall.test.mjs test/groupContextSnapshot.test.mjs",
     "check:static": "node test/checkSyntax.mjs && node test/pathLeak.check.mjs && node test/lint.check.mjs",
-    "check": "npm run check:static && npm run test:contextInjection && npm run test:env && npm run test:mcpHeaders && npm run test:mcpToolFilter && npm run test:chat && npm run test:config && npm run test:help && npm run test:providers && npm run test:thinking && npm run test:emoji && npm run test:media && npm run test:command-map && npm run test:imageDraw && npm run test:group-reply && npm run test:groupP1 && npm run test:update && npm run test:nuwa && npm run test:serverOps && npm run test:emotion && npm run test:memoryP1 && npm run test:sticker && npm run test:p2",
+    "check": "npm run check:static && npm run test:contextInjection && npm run test:env && npm run test:mcpHeaders && npm run test:mcpToolFilter && npm run test:chat && npm run test:concurrency && npm run test:config && npm run test:help && npm run test:providers && npm run test:thinking && npm run test:emoji && npm run test:media && npm run test:command-map && npm run test:imageDraw && npm run test:group-reply && npm run test:groupP1 && npm run test:update && npm run test:nuwa && npm run test:serverOps && npm run test:emotion && npm run test:memoryP1 && npm run test:sticker && npm run test:p2",
     "test:imageDraw": "node --experimental-test-module-mocks --test --test-force-exit test/imageDrawClient.test.mjs test/imageDrawQuota.test.mjs test/imageDrawFlow.test.mjs test/imageDrawArgs.test.mjs test/imageDrawAck.test.mjs test/imageDrawTool.test.mjs",
-    "test:update": "node --experimental-test-module-mocks --test --test-force-exit test/updateGuard.test.mjs test/updateFlow.test.mjs"
+    "test:update": "node --experimental-test-module-mocks --test --test-force-exit test/updateGuard.test.mjs test/updateFlow.test.mjs",
+    "test:concurrency": "node --test --test-force-exit test/concurrencyLimiter.test.mjs"
   }
 }

@@ -1140,7 +1140,8 @@ class Core {
             let previousMessageId = msg.id
             const toolForwardRecords = []
 
-            for (const toolCall of pendingToolCalls) {
+            // 只读检索类工具（多路搜索/抓取）同一轮内可并发；其余工具仍严格串行，避免发消息/写文件乱序
+            const runToolCall = async (toolCall) => {
               let name = toolCall.function.name
               let args
               try {
@@ -1193,16 +1194,36 @@ class Core {
                 }
               }
 
-              toolForwardRecords.push({
+              return {
                 platform: 'OpenAI API',
                 round: toolRoundCount,
                 name: resolvedName,
                 args: toolArgsForForward,
-                result: functionResult
+                result: functionResult,
+                toolCallId: toolCall.id
+              }
+            }
+            const canParallel = pendingToolCalls.length > 1
+              && pendingToolCalls.every(toolCall => PARALLEL_SAFE_TOOLS.has(resolveToolName(toolCall.function?.name || '', Object.keys(funcMap))))
+            let executed
+            if (canParallel) {
+              executed = await mapWithConcurrency(pendingToolCalls, TOOL_PARALLEL_LIMIT, runToolCall)
+            } else {
+              executed = []
+              for (const toolCall of pendingToolCalls) executed.push(await runToolCall(toolCall))
+            }
+
+            for (const record of executed) {
+              toolForwardRecords.push({
+                platform: record.platform,
+                round: record.round,
+                name: record.name,
+                args: record.args,
+                result: record.result
               })
 
               const toolMessageId = crypto.randomUUID()
-              const modelResult = stringifyToolResult(limitToolResult(functionResult, Config.toolResultMaxChars))
+              const modelResult = stringifyToolResult(limitToolResult(record.result, Config.toolResultMaxChars))
               toolMessages.push({
                 id: toolMessageId,
                 role: 'tool',
@@ -1210,7 +1231,7 @@ class Core {
                 originalContent: modelResult,
                 parentMessageId: previousMessageId,
                 conversationId: msg.conversationId,
-                toolCallId: toolCall.id
+                toolCallId: record.toolCallId
               })
               previousMessageId = toolMessageId
             }
@@ -1276,12 +1297,41 @@ class Core {
   }
 }
 
+/**
+ * 同轮可并发的只读检索工具白名单：只返回数据，不发消息、不写存储、不改运行状态。
+ * 其余工具（发图/发消息/写文件/工作代理/沙箱等）仍严格串行，避免副作用乱序或互相踩状态。
+ */
+const PARALLEL_SAFE_TOOLS = new Set([
+  'web_search_by_gemini', 'web_search', 'opencode_websearch', 'search', 'serp',
+  'tavily_search', 'tavily_website_extract', 'tavily_search_and_extract',
+  'exa_webfetch', 'parallel_webfetch', 'baidu_AI_Search_Tool',
+  'searchGroupTopics', 'weather', 'queryUserinfo',
+  'recognize_media', 'imageCaption', 'view_forward_msg', 'getGroupNotice',
+  'searchImage', 'searchImage_by_bing', 'searchImage_by_baidu', 'searchVideo', 'get_pixiv_images'
+])
+const TOOL_PARALLEL_LIMIT = 4
+
+/** 有界并发映射：按输入顺序返回结果，单个任务抛错由调用方自己处理 */
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const index = next++
+      results[index] = await fn(items[index], index)
+    }
+  }
+  const size = Math.min(Math.max(1, limit), items.length)
+  await Promise.all(Array.from({ length: size }, () => worker()))
+  return results
+}
+
 /** 执行 Responses API 请求的本地工具，并转换成 function_call_output items。 */
 async function executeResponsesToolCalls(core, e, toolCalls, funcMap, isAdmin, sender, round, toolGuard) {
   const toolForwardRecords = []
   const toolResults = []
 
-  for (const toolCall of toolCalls) {
+  const runOne = async (toolCall) => {
     const name = toolCall.function?.name || ''
     let args
     try {
@@ -1327,17 +1377,30 @@ async function executeResponsesToolCalls(core, e, toolCalls, funcMap, isAdmin, s
       }
     }
 
+    return { resolvedName, toolArgsForForward, functionResult, callId: toolCall.callId || toolCall.id }
+  }
+
+  const canParallel = toolCalls.length > 1
+    && toolCalls.every(toolCall => PARALLEL_SAFE_TOOLS.has(resolveToolName(toolCall.function?.name || '', Object.keys(funcMap))))
+  const executed = []
+  if (canParallel) {
+    executed.push(...await mapWithConcurrency(toolCalls, TOOL_PARALLEL_LIMIT, runOne))
+  } else {
+    for (const toolCall of toolCalls) executed.push(await runOne(toolCall))
+  }
+
+  for (const record of executed) {
     toolForwardRecords.push({
       platform: 'OpenAI Responses API',
       round,
-      name: resolvedName,
-      args: toolArgsForForward,
-      result: functionResult
+      name: record.resolvedName,
+      args: record.toolArgsForForward,
+      result: record.functionResult
     })
     toolResults.push({
       type: 'function_call_output',
-      call_id: toolCall.callId || toolCall.id,
-      output: stringifyToolResult(limitToolResult(functionResult, Config.toolResultMaxChars))
+      call_id: record.callId,
+      output: stringifyToolResult(limitToolResult(record.functionResult, Config.toolResultMaxChars))
     })
   }
 

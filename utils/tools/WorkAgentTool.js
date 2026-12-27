@@ -30,7 +30,8 @@ export class WorkAgentTool extends AbstractTool {
     return JSON.stringify({
       ok: result.ok === true,
       reply: String(result.reply ?? ''),
-      steps: result.steps ?? 0
+      steps: result.steps ?? 0,
+      reachedMaxSteps: result.reachedMaxSteps === true
     })
   }
 }

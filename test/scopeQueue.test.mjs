@@ -1,4 +1,3 @@
-// manual test: 待 B3-I 接入 test:* 脚本（B3-I）
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createScopeQueue, mergeQueuedMessages } from '../utils/scopeQueue.js'
@@ -103,6 +102,19 @@ test('G9 文本清洗与截断：单行、≤ maxTextLen，空文本拒收', () 
   assert.equal(item.text, '你好 世界')
   assert.equal(item.text.length, 5)
   assert.ok(!item.text.includes('\n'))
+})
+
+test('G9 排队条目保留 messageId 与主人标记；无值时不写字段（保持旧 drain 结构）', () => {
+  const { queue } = setup()
+  queue.enqueue('s', { text: '主人消息', userId: '1', nickname: '主人', messageId: 12345, isMaster: true })
+  queue.enqueue('s', { text: '群友消息', userId: '2', nickname: '群友', isMaster: false })
+  queue.enqueue('s', { text: '无附加字段', userId: '3', nickname: '路人' })
+  const items = queue.drain('s')
+  assert.equal(items[0].messageId, '12345')
+  assert.equal(items[0].isMaster, true)
+  assert.equal('isMaster' in items[1], false, 'false 不写入，避免误判')
+  assert.equal('messageId' in items[2], false)
+  assert.equal('isMaster' in items[2], false)
 })
 
 test('G9 mergeQueuedMessages：按行 昵称：正文，同文本去重，总长 ≤ maxChars', () => {
