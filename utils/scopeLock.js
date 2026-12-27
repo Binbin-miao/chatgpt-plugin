@@ -76,8 +76,15 @@ export async function releaseScopeLock(scope, token) {
     if (token) {
       const owner = String(token)
       if (typeof redis.eval === 'function') {
-        await redis.eval(RELEASE_LUA, 1, key, owner)
-        return
+        try {
+          // Yunzai 的 Redis 客户端是 node-redis v4：EVAL 参数必须是 { keys, arguments }。
+          // 传成 (script, 1, key, owner) 会让服务端收到空 KEYS，Lua 报错后锁一直留到 TTL 过期。
+          await redis.eval(RELEASE_LUA, { keys: [key], arguments: [owner] })
+          return
+        } catch (error) {
+          // 兼容 ioredis 等变参客户端或 eval 临时失败：退回 get+比较+del，不能把锁留给 TTL
+          globalThis.logger?.warn?.(`[ScopeLock] Lua 释放失败，回退 get+比较+del scope=${scope}：${error?.message ?? error}`)
+        }
       }
       const current = await redis.get(key)
       if (current != null && String(current) === owner) await redis.del(key)

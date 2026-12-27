@@ -811,6 +811,38 @@ test('B6 释放锁时 redis.del 抛错：只 warn 不抛，不覆盖调用方的
   assert.match(warns[0], /del 炸了/, 'warn 必须带原因')
 })
 
+test('B6 释放锁：EVAL 使用 node-redis 的 {keys, arguments} 签名；EVAL 失败回退 get+比较+del', async t => {
+  const key = scopeLockKey('evalcase')
+  const original = { get: redis.get, set: redis.set, del: redis.del, eval: redis.eval }
+  t.after(() => {
+    redis.get = original.get
+    redis.set = original.set
+    redis.del = original.del
+    if (original.eval === undefined) delete redis.eval
+    else redis.eval = original.eval
+  })
+  const store = new Map()
+  redis.set = async (k, v) => { store.set(k, v); return 'OK' }
+  redis.get = async k => (store.has(k) ? store.get(k) : null)
+  redis.del = async k => (store.delete(k) ? 1 : 0)
+
+  const calls = []
+  redis.eval = async (script, options) => { calls.push({ script, options }); return 1 }
+  store.set(key, 'tok-1')
+  await releaseScopeLock('evalcase', 'tok-1')
+  assert.equal(calls.length, 1, '有 eval 时优先原子释放')
+  assert.deepEqual(calls[0].options, { keys: [key], arguments: ['tok-1'] }, '必须传对象参数，不能传位置参数')
+
+  // eval 失败（例如旧签名报 ERR Command arguments）时必须回退，不能把锁留到 TTL
+  redis.eval = async () => { throw new Error('ERR Command arguments must be strings or integers') }
+  await releaseScopeLock('evalcase', 'tok-1')
+  assert.equal(store.has(key), false, 'eval 失败也要把匹配 token 的锁删掉')
+
+  store.set(key, '新持有者')
+  await releaseScopeLock('evalcase', 'tok-1')
+  assert.equal(store.get(key), '新持有者', 'token 不匹配时不许删别人的锁')
+})
+
 test('B6 锁粒度是 scope 不是全局：键按 scope 出现，不同账号互不阻塞', async t => {
   const { store, e, chat } = lockAwareHarness(t)
   let releaseA
