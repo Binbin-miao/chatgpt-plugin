@@ -3,6 +3,10 @@ import { conversationKeyFor, conversationKeyOf, conversationScope, conversationS
 import { clearScopeHistory, loadConversation, migrateAllScopes } from '../utils/conversationMigration.js'
 import { connectionVersion, findProvider } from '../utils/providerProfiles.js'
 import { trimConversation } from '../utils/providerFallback.js'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import plugin from '../../../lib/plugins/plugin.js'
 import common from '../../../lib/common/common.js'
 import _ from 'lodash'
@@ -46,8 +50,312 @@ import { avatarReply } from '../utils/avatarReply.js'
 import { expandQuotedForwards } from '../utils/forwardMessage.js'
 import { isBotReplyAllowed } from '../utils/botReplyWhitelist.js'
 import { pickSessionProfile, sessionProfile, allowFallbackFor } from '../utils/sessionProvider.js'
+import {
+  extractEmotionTag,
+  formatEmotionStateKey,
+  loadEmotionState,
+  saveEmotionState,
+  buildAmbianceLine,
+} from '../utils/emotionState.js'
+import { detectUserEmotion, formatUserEmotionHint } from '../utils/userEmotion.js'
+import { planGroupDelays } from '../utils/replyPacing.js'
+import {
+  needsHistorySummary,
+  summarizeMessages,
+  selectMessagesToSummarize,
+  formatSummaryBlock,
+  DEFAULT_HISTORY_SUMMARY_MAX_CHARS,
+} from '../utils/historySummary.js'
+import { getGroupJargon, saveGroupJargon, learnGroupJargon, formatJargonBlock } from '../utils/groupJargon.js'
+import { getGroupStyle, saveGroupStyle, loadGroupStyles, formatGroupStyleBlock } from '../utils/groupStyleRuntime.js'
+import { normalizeBotAliases, isCalledByName, shouldStrictBlockReply } from '../utils/groupTrigger.js'
+import { createMessageDebouncer } from '../utils/messageDebouncer.js'
+import { createScopeQueue, mergeQueuedMessages } from '../utils/scopeQueue.js'
 
 let version = Config.version
+
+/* ================= Batch 2（P1-A）接线辅助：动态块与后台任务 ================= */
+
+/** M4：从会话历史取最近 2 轮（≤4 条）纯文本 user/assistant，各截 ≤200 字，总长 ≤800 字 */
+function buildRecentDialogue(messages) {
+  const list = Array.isArray(messages) ? messages : []
+  const picked = []
+  for (let i = list.length - 1; i >= 0 && picked.length < 4; i--) {
+    const message = list[i]
+    if (!message || (message.role !== 'user' && message.role !== 'assistant')) continue
+    if (typeof message.content !== 'string') continue
+    const text = message.content.trim()
+    if (!text) continue
+    picked.push(`${message.role === 'user' ? '用户' : '助手'}: ${text.slice(0, 200)}`)
+  }
+  if (picked.length === 0) return ''
+  const joined = picked.reverse().join('\n')
+  return joined.length > 800 ? joined.slice(-800) : joined
+}
+
+/** 子任务 LLM 调用器：provider 口径与记忆召回一致（空/current/all 跟随全局，其余为提供商条目 ID） */
+async function createSubLlmInvoker(providerRaw) {
+  const provider = typeof providerRaw === 'string' && providerRaw && providerRaw !== 'current' && providerRaw !== 'all'
+    ? providerRaw
+    : undefined
+  const { SubLLM } = await import('../model/SubLLM.js')
+  const client = new SubLLM({ provider, temperature: 0, timeoutMs: 60000 })
+  return (prompt, opts = {}) => client.chat(prompt, opts)
+}
+
+/** Redis 键值适配器：满足 groupJargon / groupStyleRuntime 需要的 { get, set, expire } */
+function redisKvStore() {
+  const client = globalThis.redis
+  if (!client) return undefined
+  return {
+    get: key => client.get(key),
+    set: (key, value) => client.set(key, value),
+    expire: typeof client.expire === 'function' ? (key, seconds) => client.expire(key, seconds) : undefined,
+  }
+}
+
+/* M10 群黑话学习计数与防重入（内存 Set 上限 200，完成即删；不阻塞主对话） */
+const JARGON_COUNTER_PREFIX = 'CHATGPT:JARGON_COUNT:'
+const JARGON_COUNTER_TTL_SECONDS = 7 * 24 * 3600
+const JARGON_LEARNING_MAX_INFLIGHT = 200
+const JARGON_LEARN_WINDOW_SECONDS = 6 * 3600
+const jargonLearningInFlight = new Set()
+
+/** 后台学习某群黑话：有界读取最近 ≤60 条原文（先取倒序 id/行，再按 id 取正文），LLM 提炼后写回（失败由调用方 warn） */
+async function learnGroupJargonForGroup(groupId, config) {
+  const store = redisKvStore()
+  const existing = await getGroupJargon(store, groupId)
+  const nowSec = Math.floor(Date.now() / 1000)
+  const sinceSec = nowSec - JARGON_LEARN_WINDOW_SECONDS
+  const { MemoryStore } = await import('../utils/memory/store.js')
+  // 有界：ZREVRANGEBYSCORE ... LIMIT 0 60（文件后端为 readRecent 60 条），不加载整个 6 小时窗口
+  const { rows } = await new MemoryStore().getRecentRawMessagesPage(groupId, nowSec, 0, 60)
+  const recent = (Array.isArray(rows) ? rows : [])
+    .filter(row => row && !row.isCommand && row.text && (Number(row.time) || 0) >= sinceSec)
+    .sort((a, b) => (Number(a.time) || 0) - (Number(b.time) || 0))
+    .slice(-60)
+  if (recent.length === 0) return
+  const llm = await createSubLlmInvoker(config.memoryRecallProvider)
+  const learned = await learnGroupJargon({ rows: recent, existing, llm, groupId })
+  if (learned && learned.length > 0) await saveGroupJargon(store, groupId, learned)
+}
+
+/** 每次群消息计数 +1（Redis 带 7 天 TTL）；达到阈值清零并在后台触发一次学习 */
+async function countGroupJargonMessage(groupId, config) {
+  const client = globalThis.redis
+  if (!client || typeof client.get !== 'function' || typeof client.set !== 'function') return
+  const key = `${JARGON_COUNTER_PREFIX}${groupId}`
+  const rawInterval = Number(config.groupJargonLearnIntervalMessages ?? 100)
+  const interval = Number.isFinite(rawInterval) && rawInterval > 0 ? Math.trunc(rawInterval) : 100
+  const count = (Number(await client.get(key)) || 0) + 1
+  if (count < interval) {
+    await client.set(key, String(count), { EX: JARGON_COUNTER_TTL_SECONDS })
+    return
+  }
+  await client.set(key, '0', { EX: JARGON_COUNTER_TTL_SECONDS })
+  if (jargonLearningInFlight.has(groupId) || jargonLearningInFlight.size >= JARGON_LEARNING_MAX_INFLIGHT) return
+  jargonLearningInFlight.add(groupId)
+  Promise.resolve()
+    .then(() => learnGroupJargonForGroup(groupId, config))
+    .catch(err => logger?.warn?.(`[Chatgpt][jargon] 群 ${groupId} 黑话学习失败：${err?.message || err}`))
+    .finally(() => jargonLearningInFlight.delete(groupId))
+}
+
+/* 同一事件只计一次（同一消息可能先后进入 chatgpt 与第一人称呼叫规则）；WeakSet 随事件 GC */
+const jargonCountedEvents = new WeakSet()
+
+/** M10 消息计数入口：群聊开启黑话学习时对每个群友消息 +1，不阻塞消息处理 */
+function observeGroupJargonMessage(e) {
+  if (Config.groupJargonEnabled !== true || !e?.isGroup || typeof e !== 'object') return
+  if (jargonCountedEvents.has(e)) return
+  jargonCountedEvents.add(e)
+  const groupId = String(e.group_id ?? e.group?.group_id ?? '')
+  if (!groupId) return
+  countGroupJargonMessage(groupId, Config).catch(err => {
+    logger?.warn?.(`[Chatgpt][jargon] 群 ${groupId} 黑话计数失败：${err?.message || err}`)
+  })
+}
+
+/* E6 表情池自动收集：同一事件只触发一次（WeakSet 随事件 GC，无常驻增长） */
+const stickerCollectedEvents = new WeakSet()
+
+function hasStickerImageEvent(e) {
+  if (!e || typeof e !== 'object') return false
+  if (Array.isArray(e.img)) {
+    if (e.img.length > 0) return true
+  } else if (typeof e.img === 'string' && e.img.trim()) {
+    return true
+  }
+  const message = e.message
+  if (Array.isArray(message)) return message.some(seg => seg && seg.type === 'image')
+  return typeof message === 'string' && message.includes('[CQ:image')
+}
+
+/**
+ * 收到群图片消息时后台收集到表情池：不阻塞本轮、失败 warn。
+ * 视觉模型打标当前未接入（不注入 llm），图片按文件名/目录情绪归类；高资源 VLM 保持关闭语义。
+ */
+function scheduleStickerCollect(e) {
+  if (!e || stickerCollectedEvents.has(e) || !hasStickerImageEvent(e)) return
+  stickerCollectedEvents.add(e)
+  Promise.resolve()
+    .then(() => import('../utils/stickerLibrary.js'))
+    .then(({ collectStickerFromEvent }) => collectStickerFromEvent(e))
+    .then(result => {
+      if (result && result.added === false && result.error) {
+        logger?.warn?.(`[Chatgpt][sticker] 表情收集跳过：${String(result.error).slice(0, 120)}`)
+      }
+    })
+    .catch(err => logger?.warn?.(`[Chatgpt][sticker] 表情收集失败：${err?.message || err}`))
+}
+
+/**
+ * E6 收集入口：每条群消息（含被直接呼叫与被动观察路径）都调用，不依赖 Bot 是否回复。
+ * 仅在开关开启、群聊且消息含图时触发；WeakSet 保证同一事件只收集一次。
+ */
+function observeStickerCollect(e) {
+  if (Config.stickerAutoCollectEnabled !== true || !e?.isGroup || typeof e !== 'object') return
+  if (!hasStickerImageEvent(e)) return
+  scheduleStickerCollect(e)
+}
+
+/* ================= Batch 4（P2）接线辅助：语音转写（E9）与动态块上限 ================= */
+
+/** M12 关系画像：每轮最多读取的 user 事实条数（模块内部再按 8 条提取） */
+const RELATIONSHIP_MAX_FACTS = 20
+
+/** E9：本地语音文件只允许位于系统临时目录或 data/chatgpt 下（与表情池本地来源同一边界，防任意文件读取） */
+function sttAllowedLocalRoots() {
+  return [os.tmpdir(), path.join(process.cwd(), 'data', 'chatgpt')].map(dir => path.resolve(dir))
+}
+
+/** E9：本地语音文件扩展名白名单（realpath 之后校验，避免 .json/.ndjson 等任意文件被送进转写接口） */
+const STT_AUDIO_EXTENSIONS = new Set([
+  '.amr', '.silk', '.mp3', '.wav', '.ogg', '.m4a', '.aac', '.flac', '.opus', '.webm',
+])
+
+function sttPathInside(root, target) {
+  const rel = path.relative(root, target)
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)
+}
+
+/** 事件里是否带语音段（record / voice / audio）；纯形式判断，不加载 STT 模块 */
+function hasAudioSegment(e) {
+  const isAudio = type => ['record', 'voice', 'audio'].includes(String(type ?? '').toLowerCase())
+  if (Array.isArray(e?.message)) return e.message.some(segment => segment && isAudio(segment.type))
+  if (e?.message && typeof e.message === 'object' && isAudio(e.message.type)) return true
+  const raw = typeof e?.raw_message === 'string' ? e.raw_message : typeof e?.message === 'string' ? e.message : ''
+  return /\[CQ:(?:record|voice|audio)[,\]]/i.test(raw)
+}
+
+/**
+ * E9：语音转写是否真正可用（开关 + 服务地址 + 密钥都齐，与 speechToText.isSttEnabled 同口径）。
+ * 只用于入口放行判断，避免「开了开关却没配服务」时把空正文的语音消息送进模型；不 import STT 模块。
+ */
+function voiceSttActive() {
+  return Config.sttEnabled === true &&
+    Boolean(String(Config.sttBaseUrl || '').trim()) &&
+    Boolean(String(Config.sttApiKey || '').trim())
+}
+
+/** 从语音来源里取一个带后缀的短文件名给转写接口（不暴露完整路径） */
+function sttFilenameOf(source) {
+  const clean = String(source ?? '').split(/[?#]/)[0]
+  const base = path.basename(clean)
+  return /^[\w.-]{1,64}$/.test(base) && path.extname(base) ? base : 'audio.amr'
+}
+
+/**
+ * 读取本地语音文件（≤ maxBytes）：本地路径只允许落在 os.tmpdir() / data/chatgpt 下，
+ * 解析符号链接真实路径后复核边界与音频扩展名白名单；
+ * 越界/非音频/不存在/超限一律返回 null（调用方只 debug，不阻断对话）。
+ */
+async function readLocalAudioForStt(source, maxBytes) {
+  let raw = String(source ?? '').trim()
+  if (!raw) return null
+  if (/^file:\/\//i.test(raw)) {
+    try { raw = fileURLToPath(raw) } catch { return null }
+  }
+  const resolved = path.resolve(raw)
+  const allowed = target => sttAllowedLocalRoots().some(root => {
+    if (sttPathInside(root, target)) return true
+    try { return sttPathInside(fs.realpathSync(root), target) } catch { return false }
+  })
+  if (!allowed(resolved)) return null
+  const real = await fs.promises.realpath(resolved).catch(() => '')
+  if (!real || !allowed(real)) return null
+  const ext = path.extname(real).toLowerCase()
+  if (!STT_AUDIO_EXTENSIONS.has(ext)) {
+    logger.debug(`[Chatgpt][STT] 本地语音扩展名不在白名单，本轮跳过：${ext || '(无扩展名)'}`)
+    return null
+  }
+  const stat = await fs.promises.stat(real).catch(() => null)
+  if (!stat?.isFile() || stat.size <= 0 || stat.size > maxBytes) return null
+  return await fs.promises.readFile(real).catch(() => null)
+}
+
+/**
+ * E9 语音转写（默认关闭）：开关开启且事件含语音段时调用外部 ASR，成功返回转写文本，否则空串。
+ * - `cfg.sttEnabled !== true`（默认）时零 import 零调用；
+ * - 仅 http(s) 交给模块的 transcribeEventAudio（模块内受超时/大小约束），本地路径走上面的安全边界；
+ * - 任何失败/超时只记 debug，不抛、不阻断对话；不缓存音频、不落盘。
+ */
+async function transcribeVoiceInput(e, cfg) {
+  if (cfg?.sttEnabled !== true) return ''
+  try {
+    const stt = await import('../utils/speechToText.js')
+    if (!stt.isSttEnabled(cfg)) return ''
+    const source = stt.extractAudioUrlFromEvent(e)
+    if (!source) return ''
+    const maxBytes = stt.getSttConfig(cfg).maxBytes
+    let result
+    if (/^https?:\/\//i.test(source)) {
+      result = await stt.transcribeEventAudio(e, { cfg, filename: sttFilenameOf(source) })
+    } else if (/^[a-z][a-z0-9+.-]*:\/\//i.test(source) && !/^file:\/\//i.test(source)) {
+      logger.debug('[Chatgpt][STT] 不支持的语音来源协议，本轮跳过')
+      return ''
+    } else {
+      const buffer = await readLocalAudioForStt(source, maxBytes)
+      if (!buffer) {
+        logger.debug('[Chatgpt][STT] 本地语音不可用或超出大小/目录限制，本轮跳过')
+        return ''
+      }
+      result = await stt.transcribeAudio(buffer, { cfg, filename: sttFilenameOf(source) })
+    }
+    if (!result || result.error || !result.text) {
+      if (result?.error) logger.debug(`[Chatgpt][STT] 语音转写失败，本轮跳过：${result.error}`)
+      return ''
+    }
+    logger.info(`[Chatgpt][STT] 语音消息转写成功（${result.text.length} 字）`)
+    return result.text
+  } catch (err) {
+    logger.debug(`[Chatgpt][STT] 语音转写异常，本轮跳过：${err?.message || err}`)
+    return ''
+  }
+}
+
+/* M5 增量提炼调度：单个全局 unref 定时器，仅开关为真时调用 dailyConsolidation，禁止每群定时器 */
+const INCREMENTAL_SCHEDULE_INTERVAL_MS = 10 * 60 * 1000
+let incrementalSchedulerStarted = false
+
+function startIncrementalScheduler() {
+  if (incrementalSchedulerStarted) return
+  incrementalSchedulerStarted = true
+  const timer = setInterval(() => {
+    if (Config.enableMemory !== true || Config.memoryIncrementalExtractEnabled !== true) return
+    import('../utils/memory/dailyTask.js')
+      .then(({ dailyConsolidation }) => dailyConsolidation.runIncrementalWindow({ now: Date.now() }))
+      .then(result => {
+        if (result && !result.skipped && (result.processed || 0) > 0) {
+          logger?.info?.(`[MemoryV2] 增量提炼窗口完成：处理 ${result.processed} 条原文`)
+        }
+      })
+      .catch(err => logger?.warn?.(`[MemoryV2] 增量提炼调度失败：${err?.message || err}`))
+  }, INCREMENTAL_SCHEDULE_INTERVAL_MS)
+  if (typeof timer?.unref === 'function') timer.unref()
+}
+
+startIncrementalScheduler()
 
 /**
  * 正常回复抢不到 scope 锁时最多等这么久。
@@ -97,13 +405,224 @@ function failedReplyRecallSeconds(config, e) {
  * @returns {boolean}
  */
 export function isFirstPersonCall(e, name) {
+  const rawAliases = Config.groupTriggerAliases
+  const configAliases = normalizeBotAliases({ aliases: rawAliases })
+  // G6 群触发收紧（默认关）：@了别人且没叫 bot 名字/别名时不触发
+  if (Config.groupStrictTrigger === true &&
+    shouldStrictBlockReply(e, { botName: name, aliases: rawAliases, strict: true })) {
+    return false
+  }
   const selfId = String(e?.self_id || e?.bot?.uin || '')
   // @ 了就当作呼叫：框架不把 at 段写进 e.msg，只 @ 不打字时 e.msg 是空的，靠文字匹配永远不成立
   if (e?.atme || e?.atBot || (selfId && String(e?.at || '') === selfId)) return true
   const trimmed = String(name ?? '').trim()
+  // 别名表非空时按别名表（含主名）匹配，忽略大小写；为空时保持原来的主名 includes 语义
+  if (configAliases.length > 0) {
+    return isCalledByName(String(e?.msg || ''), normalizeBotAliases({ botName: name, aliases: rawAliases }))
+  }
   // 名字为空时不做文字匹配：includes('') 恒真，会把所有消息都当成呼叫吃掉
   if (!trimmed) return false
   return String(e?.msg || '').includes(trimmed)
+}
+
+/* ================= Batch 3（P1-B）接线辅助：G8 防抖 / G9 忙时排队 ================= */
+
+/** 复制事件并按需覆盖字段（兼容 TRSS 不可枚举属性），额外标记写成非枚举 */
+function cloneEventWith(e, overrides = {}, markers = {}) {
+  const clone = Object.create(
+    Object.getPrototypeOf(e) || Object.prototype,
+    { ...Object.getOwnPropertyDescriptors(e), ...Object.getOwnPropertyDescriptors(overrides) }
+  )
+  for (const [key, value] of Object.entries(markers)) {
+    Object.defineProperty(clone, key, { value, enumerable: false, configurable: true })
+  }
+  return clone
+}
+
+/**
+ * G8：把一批群消息正文拼成一条（每条 ≤400 字，总 ≤1000 字）
+ *
+ * @param {string[]} texts
+ * @param {{ perMessageMax?: number, totalMax?: number }} [options]
+ * @returns {string}
+ */
+export function mergeDebouncedTexts(texts, { perMessageMax = 400, totalMax = 1000 } = {}) {
+  const parts = []
+  for (const raw of Array.isArray(texts) ? texts : []) {
+    const text = String(raw ?? '').trim()
+    if (!text) continue
+    parts.push(text.length > perMessageMax ? text.slice(0, perMessageMax) : text)
+  }
+  if (parts.length === 0) return ''
+  const joined = parts.join('\n')
+  return joined.length > totalMax ? joined.slice(0, totalMax) : joined
+}
+
+/** 事件是否 @ 了 bot 本人（@bot 与私聊不参与 G8 合并，必须立即处理） */
+function isAtBotEvent(e) {
+  const selfId = String(e?.self_id || e?.bot?.uin || '')
+  if (e?.atme || e?.atBot) return true
+  if (selfId && String(e?.at ?? '') === selfId) return true
+  if (selfId && Array.isArray(e?.message)) {
+    for (const seg of e.message) {
+      if (seg?.type !== 'at') continue
+      const id = String(seg.qq ?? seg.id ?? seg.user_id ?? seg.uin ?? '')
+      if (id === selfId) return true
+    }
+  }
+  if (selfId && typeof e?.raw_message === 'string' && e.raw_message.includes('[CQ:at')) {
+    for (const match of e.raw_message.matchAll(/\[CQ:at,qq=([^,\]\s]+)/gi)) {
+      if (String(match[1] ?? '').trim() === selfId) return true
+    }
+  }
+  return false
+}
+
+/** 当前消息是否应进入 G8 群聊防抖缓冲（仅群聊、非命令、非 @bot、开关开启） */
+function shouldDebounceGroupMessage(e) {
+  if (!e || typeof e !== 'object') return false
+  if (Config.messageDebounceMs == null || !(Number(Config.messageDebounceMs) > 0)) return false
+  if (!e.isGroup) return false
+  if (!(e.group_id ?? e.group?.group_id)) return false
+  if (e.__groupDebounced === true) return false
+  const msg = String(e.msg ?? '')
+  if (!msg.trim() || msg.trimStart().startsWith('#')) return false
+  if (e.cmd) return false
+  if (isAtBotEvent(e)) return false
+  return true
+}
+
+/* G8 去抖器单例：按 group+user 合并，≤200 key，定时器 unref；关闭时完全不创建 */
+let firstPersonDebouncer = null
+let firstPersonDebouncerMs = 0
+
+function getFirstPersonDebouncer() {
+  const ms = Math.floor(Number(Config.messageDebounceMs) || 0)
+  if (!(ms > 0)) return null
+  if (!firstPersonDebouncer || firstPersonDebouncerMs !== ms) {
+    if (firstPersonDebouncer) firstPersonDebouncer.flushAll()
+    firstPersonDebouncerMs = ms
+    firstPersonDebouncer = createMessageDebouncer({
+      debounceMs: Math.min(ms, 2000),
+      maxWaitMs: 2500,
+      maxBatchMessages: 5,
+      maxKeys: 200,
+      onFlush: (key, items) => dispatchDebouncedFirstPerson(key, items),
+    })
+  }
+  return firstPersonDebouncer
+}
+
+/** 防抖窗口到期：保留最后一条事件为主事件，正文合并后回到正常第一人称入口处理 */
+function dispatchDebouncedFirstPerson(key, items) {
+  if (!Array.isArray(items) || items.length === 0) return
+  const last = items[items.length - 1]
+  const chat = last?.chat
+  const primary = last?.e
+  if (!chat || !primary) return
+  const mergedText = mergeDebouncedTexts(items.map(item => item?.e?.msg))
+  if (!mergedText) return
+  const mergedEvent = cloneEventWith(primary, { msg: mergedText, raw_message: mergedText }, { __groupDebounced: true })
+  Promise.resolve()
+    .then(() => chat.chatgpt_for_firstperson_call(mergedEvent, { automatic: false, fromDebounce: true }))
+    .catch(err => logger?.warn?.(`[Chatgpt][G8] 防抖合并消息处理失败 (key=${key})：${err?.message || err}`))
+}
+
+/* G9 忙时排队单例：纯内存有界队列（每 scope 5 条 / TTL 60s / 200 scope），关闭时完全不创建 */
+let busyScopeQueue = null
+
+function getBusyScopeQueue() {
+  if (!busyScopeQueue) busyScopeQueue = createScopeQueue()
+  return busyScopeQueue
+}
+
+/**
+ * G9：把抢不到会话锁的本轮用户消息入队（纯内存、有界）
+ *
+ * @param {string} scope
+ * @param {object} e
+ * @param {string} prompt
+ */
+function enqueueBusyMessage(scope, e, prompt, { at } = {}) {
+  const text = String(prompt ?? e?.msg ?? '').trim()
+  if (!text) return { accepted: false, dropped: false }
+  const payload = {
+    text,
+    userId: e?.user_id ?? e?.sender?.user_id ?? '',
+    nickname: e?.sender?.card || e?.sender?.nickname || '',
+  }
+  if (Number.isFinite(Number(at))) payload.at = Number(at)
+  return getBusyScopeQueue().enqueue(scope, payload)
+}
+
+/**
+ * G9：排队消息重放时锁又被别人拿走，不能把已经 drain 出来的消息丢掉。
+ * 优先按原始条目（保留正文/用户/到达时间）逐条放回队列；没有原始条目时退回按事件重建。
+ * 到达时间沿用原值，让条目仍受 TTL 自然淘汰，不会因为重试无限续命。
+ */
+function requeueQueuedMessages(scope, items, e, prompt, at) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return enqueueBusyMessage(scope, e, prompt, { at })
+  }
+  const queue = getBusyScopeQueue()
+  let accepted = false
+  let dropped = false
+  for (const item of items) {
+    const result = queue.enqueue(scope, {
+      text: item?.text,
+      userId: item?.userId,
+      nickname: item?.nickname,
+      at: item?.at,
+    })
+    accepted = accepted || result.accepted === true
+    dropped = dropped || result.dropped === true
+  }
+  return { accepted, dropped }
+}
+
+/**
+ * G9：用原事件字段构造排队后的新用户消息事件（替换正文、清理旧引用/媒体残留、标记 fromQueue 防重复排队）
+ *
+ * @param {object} e 原事件（模板）
+ * @param {string} mergedText 合并后的正文
+ * @param {{ userId?: string, nickname?: string }} [lastUser] 最后一条排队消息的身份
+ * @returns {object}
+ */
+export function buildQueuedEvent(e, mergedText, lastUser = {}) {
+  const text = String(mergedText ?? '').trim()
+  const overrides = {
+    msg: text,
+    raw_message: text,
+    message: [],
+    message_id: undefined,
+    reply_id: undefined,
+    source: undefined,
+    sourceMsg: undefined,
+    sourceForwards: undefined,
+    source_message_id: undefined,
+    img: undefined,
+    theImgIsGetFromSource: false,
+    get_Video: undefined,
+    get_File: undefined,
+    atme: false,
+    atBot: false,
+    at: undefined,
+  }
+  const userId = String(lastUser?.userId ?? '').trim()
+  const nickname = String(lastUser?.nickname ?? '').trim()
+  overrides.user_id = userId
+  // 身份白名单构造：绝不复用完成方 sender 的 role/title/level 等权限字段，
+  // 也不继承完成方事件上的 isMaster / member，排队消息一律按普通成员处理。
+  overrides.sender = {
+    user_id: userId,
+    nickname,
+    card: nickname,
+    role: 'member',
+  }
+  overrides.isMaster = false
+  overrides.member = undefined
+  overrides.isAdmin = false
+  return cloneEventWith(e, overrides, { __fromQueue: true })
 }
 
 /** 分流规则的降级提示只打一次：配错之后该群的每条消息都会走到这里，逐条 warn 会把日志淹掉 */
@@ -259,12 +778,20 @@ export class chatgpt extends plugin {
       ]
     })
     this.toggleMode = toggleMode
-    this.reply = async (msg, quote, data) => {
+    this.reply = this._replyForEvent(e)
+  }
+
+  /**
+   * 为指定事件构造 reply：回复目标与按钮注入都绑定该事件。
+   * 排队消息重放时用它绑定队列事件，避免把回复发到完成方的消息上。
+   */
+  _replyForEvent(e) {
+    return async (msg, quote, data) => {
       if (!Config.enableMd) {
         return e.reply(msg, quote, data)
       }
       let handler = e.runtime?.handler || {}
-      const btns = await handler.call('chatgpt.button.post', this.e, data)
+      const btns = await handler.call('chatgpt.button.post', e, data)
       if (btns) {
         const btnElement = {
           type: 'button',
@@ -513,11 +1040,16 @@ export class chatgpt extends plugin {
    * #chatgpt
    */
   async chatgpt(e) {
+    observeGroupJargonMessage(e)
+    observeStickerCollect(e)
     let msg = e.msg
     let prompt
     let forcePictureMode = false
+    // E9 语音消息（默认关闭）：部分适配器的纯语音消息没有正文（e.msg 为空），开启转写时放行到
+    // 统一转写入口（_abstractChatLocked）；关闭时与原判断完全一致。
+    const voiceOnly = !msg && voiceSttActive() && hasAudioSegment(e)
     if (this.toggleMode === 'at') {
-      if (!msg || e.msg?.startsWith('#')) {
+      if ((!msg && !voiceOnly) || e.msg?.startsWith('#')) {
         return false
       }
       if ((e.isGroup || e.group_id) && !(e.atme || e.atBot || (e.at === e.self_id))) {
@@ -525,7 +1057,7 @@ export class chatgpt extends plugin {
       }
       if (e.user_id == getUin(e)) return false
       if (!groupReply.markHandled(e)) return false
-      prompt = isTrss ? processCQMessage(e.raw_message, getUin(e), { keepForward: Boolean(Config.viewForwardMsgTool) }) : msg.trim()
+      prompt = isTrss ? processCQMessage(e.raw_message, getUin(e), { keepForward: Boolean(Config.viewForwardMsgTool) }) : String(msg ?? '').trim()
       try {
         if (e.isGroup && !isTrss) {
           let mm = this.e.bot.gml
@@ -601,14 +1133,29 @@ export class chatgpt extends plugin {
   /**
    * bot现在可以对「包含第一人称的句子」回复
    */
-  async chatgpt_for_firstperson_call(e, { automatic = false } = {}) {
+  async chatgpt_for_firstperson_call(e, { automatic = false, fromDebounce = false } = {}) {
+    if (!fromDebounce) {
+      observeGroupJargonMessage(e)
+      observeStickerCollect(e)
+    }
+    // G8 群聊防抖（默认关）：未 @bot 的群普通消息在进入第一人称判定前先缓冲合并；
+    // 合并后的回调带 fromDebounce 重新进入本函数，不再二次缓冲。
+    if (!automatic && !fromDebounce && shouldDebounceGroupMessage(e)) {
+      const debouncer = getFirstPersonDebouncer()
+      if (debouncer) {
+        debouncer.push(`${e.group_id ?? e.group?.group_id}:${e.user_id ?? e.sender?.user_id}`, { e, chat: this })
+        return false
+      }
+    }
     // 这条规则的 reg 是全量匹配，本函数于是成为每条消息都会走到的公共路径：
     // 「没喊名字」与「功能已关闭」都先判掉。两者都不打日志——关掉第一人称后每条群消息
     // 都会走到这里，逐条记一行只会把日志淹掉。
     if (!automatic && !isFirstPersonCall(e, Config.tts_First_person)) return false
     if (!automatic && !Config.chat_for_First_person) return false
     let msg = e.msg
-    if (!msg || e.msg?.startsWith('#')) {
+    // E9 语音消息（默认关闭）：纯语音消息可能没有正文，开启转写时允许进入（其余判断不变）
+    const voiceOnly = !msg && voiceSttActive() && hasAudioSegment(e)
+    if ((!msg && !voiceOnly) || e.msg?.startsWith('#')) {
       logger.info('[chatgpt] 消息以#开头，，不予理会')
       return false
     }
@@ -626,7 +1173,7 @@ export class chatgpt extends plugin {
     //   }
     //   return false
     // }
-    let prompt = isTrss ? processCQMessage(e.raw_message, getUin(e), { keepForward: Boolean(Config.viewForwardMsgTool) }) : msg.trim()
+    let prompt = isTrss ? processCQMessage(e.raw_message, getUin(e), { keepForward: Boolean(Config.viewForwardMsgTool) }) : String(msg ?? '').trim()
     let groupId = e.isGroup ? e.group.group_id : ''
     if (await redis.get('CHATGPT:SHUT_UP:ALL') || await redis.get(`CHATGPT:SHUT_UP:${groupId}`)) {
       logger.info('[chatgpt] chatgpt闭嘴中，不予理会')
@@ -799,15 +1346,30 @@ export class chatgpt extends plugin {
    * - 正常回复：最多等 `SCOPE_LOCK_WAIT_MS`，等不到就跳过本轮。
    */
   async _abstractChat(e, prompt, use, forcePictureMode = false, opts = {}) {
-    const { automatic = false } = opts
+    const { automatic = false, fromQueue = false, queueAt } = opts
     // 锁粒度 = 会话 scope（groupMerge 下是群号，否则是账号），与会话键同源
     const scope = conversationScope(e, Config.getConfig().groupMerge)
     let lockHeld = false
     if (scope) {
       lockHeld = await acquireScopeLock(scope, { waitMs: automatic ? 0 : SCOPE_LOCK_WAIT_MS })
       if (!lockHeld) {
-        if (automatic) logger.debug(`[Chatgpt][ScopeLock] 自主回复抢不到锁，跳过本次 (scope=${scope})`)
-        else logger.info(`[Chatgpt][ScopeLock] 该会话上一轮还没结束，跳过本次 (scope=${scope})`)
+        if (automatic) {
+          logger.debug(`[Chatgpt][ScopeLock] 自主回复抢不到锁，跳过本次 (scope=${scope})`)
+          return false
+        }
+        // G9（默认关）：忙时新消息入队等待，不再直接丢弃
+        if (Config.queuedMessagesEnabled === true && !fromQueue) {
+          const queued = enqueueBusyMessage(scope, e, prompt)
+          logger.info(`[Chatgpt][ScopeLock] 该会话上一轮还没结束，${queued.accepted ? '消息已入队等待处理' : '跳过本次'} (scope=${scope})`)
+          return false
+        }
+        // G9：排队消息重放时锁又被别人拿走 —— 已经 drain 出来的消息必须放回队列，不能只打日志丢掉
+        if (Config.queuedMessagesEnabled === true && fromQueue) {
+          const requeued = requeueQueuedMessages(scope, opts.queueItems, e, prompt, queueAt)
+          logger.info(`[Chatgpt][ScopeLock] 排队消息重放时锁仍被占用，${requeued.accepted ? '已放回队列等待下次处理' : '跳过本次'} (scope=${scope})`)
+          return false
+        }
+        logger.info(`[Chatgpt][ScopeLock] 该会话上一轮还没结束，跳过本次 (scope=${scope})`)
         return false
       }
     }
@@ -816,10 +1378,50 @@ export class chatgpt extends plugin {
     } finally {
       // 异常路径同样释放：否则这个 scope 会被锁到 TTL 到期，期间谁都答不了
       if (lockHeld) await releaseScopeLock(scope)
+      // G9：持锁请求结束后再消费队列（无定时器；队列消息带 fromQueue 防重复排队）
+      if (lockHeld && scope && Config.queuedMessagesEnabled === true) {
+        this._drainQueuedScope(scope, e, use, forcePictureMode, opts)
+      }
     }
   }
 
+  /**
+   * G9：释放会话锁后取出该 scope 的排队消息，合并成一条新用户消息触发一次正常对话处理。
+   * 纯异步立即返回，不新增定时器；队列为空时零开销。
+   */
+  _drainQueuedScope(scope, templateEvent, use, forcePictureMode, opts) {
+    let items = []
+    try {
+      items = getBusyScopeQueue().drain(scope)
+    } catch (err) {
+      logger?.warn?.(`[Chatgpt][G9] 读取排队消息失败 (scope=${scope})：${err?.message || err}`)
+      return
+    }
+    if (!items.length) return
+    const mergedText = mergeQueuedMessages(items)
+    if (!mergedText) return
+    const lastItem = items[items.length - 1]
+    const queuedEvent = buildQueuedEvent(templateEvent, mergedText, lastItem)
+    const nextOpts = {
+      ...opts,
+      automatic: false,
+      fromQueue: true,
+      queueAt: lastItem?.at,
+      queueItems: items,
+    }
+    // 重放必须绑定队列事件：this.e / this.reply / 回复设置读取都指向排队消息的真实用户，
+    // 而不是刚完成的那一轮（否则会拿完成方身份发回复、读配置）
+    const runner = Object.create(this)
+    runner.e = queuedEvent
+    runner.reply = this._replyForEvent(queuedEvent)
+    Promise.resolve()
+      .then(() => runner.abstractChat(queuedEvent, mergedText, use, forcePictureMode, nextOpts))
+      .catch(err => logger?.warn?.(`[Chatgpt][G9] 排队消息处理失败 (scope=${scope})：${err?.message || err}`))
+  }
+
   async _abstractChatLocked(e, prompt, use, forcePictureMode = false, { automatic = false } = {}) {
+    observeGroupJargonMessage(e)
+    observeStickerCollect(e)
     const __perf = { t0: Date.now(), tMem: 0 }
     const providerSource = structuredClone(Config.getConfig())
     // 会话分流只影响正式对话：群聊自主回复的判断模型是独立配置（groupReply.provider），刻意不动。
@@ -860,6 +1462,14 @@ export class chatgpt extends plugin {
 
     /** 备份用户最初的 e.msg */
     e.msg_bak_2 = e.msg
+    // E9 语音转写（默认关闭）：开启且事件含语音段时，把 `[语音消息转写] …` 追加到本轮输入正文
+    // （不覆盖原 prompt、不进稳定 system）；关闭时零 import 零调用，失败只 debug 不阻断，超时由模块 20s 兜底。
+    if (config.sttEnabled === true) {
+      const transcript = await transcribeVoiceInput(e, config)
+      if (transcript) prompt = `${prompt ? `${prompt}\n` : ''}[语音消息转写] ${transcript}`
+    }
+    /** 处理引用/识图前的用户本轮正文：供记忆召回 query 使用，不受后续拼装内容影响 */
+    const rawUserPrompt = typeof prompt === 'string' ? prompt : ''
 
     let userSetting = await getUserReplySetting(this.e)
     let useTTS = !!userSetting.useTTS
@@ -934,24 +1544,27 @@ export class chatgpt extends plugin {
 
     const emotionFlag = await redis.get(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`)
     let userReplySetting = await getUserReplySetting(this.e)
+    // 情绪纠正提示只在本轮最终请求时临时附加，不拼进 prompt/userInput，避免落盘进会话历史
+    let emotionFixHint = ''
     // 图片模式就不管了，降低抱歉概率
     if (config.ttsMode === 'azure' && config.enhanceAzureTTSEmotion && userReplySetting.useTTS === true && await AzureTTS.getEmotionPrompt(e)) {
       switch (emotionFlag) {
         case '1':
-          prompt += '(上一次回复没有添加情绪，请确保接下来的对话正确使用情绪和情绪格式，回复时忽略此内容。)'
+          emotionFixHint = '(上一次回复没有添加情绪，请确保接下来的对话正确使用情绪和情绪格式，回复时忽略此内容。)'
           break
         case '2':
-          prompt += '(不要使用给出情绪范围的词和错误的情绪格式，请确保接下来的对话正确选择情绪，回复时忽略此内容。)'
+          emotionFixHint = '(不要使用给出情绪范围的词和错误的情绪格式，请确保接下来的对话正确选择情绪，回复时忽略此内容。)'
           break
         case '3':
-          prompt += '(不要给出多个情绪[]项，请确保接下来的对话给且只给出一个正确情绪项，回复时忽略此内容。)'
+          emotionFixHint = '(不要给出多个情绪[]项，请确保接下来的对话给且只给出一个正确情绪项，回复时忽略此内容。)'
           break
       }
     }
     // // 呆毛版 全局破限
     // prompt += config.paimon_globalLimitBreak || ''
 
-    logger.info(`[Chatgpt][Input]: ${prompt}`)
+    // 日志仍保留本轮情绪纠正提示，便于排查
+    logger.info(`[Chatgpt][Input]: ${emotionFixHint ? `${prompt}\n${emotionFixHint}` : prompt}`)
     let previousConversation
     let conversation = {}
     // 会话键的唯一来源（与通道无关）；取不到身份时必须中止，不能拿空串去读写 Redis
@@ -1026,17 +1639,15 @@ export class chatgpt extends plugin {
     let memoryBlock = ''
     if (config.enableMemory) {
       try {
-        const { buildMemoryPrompt } = await import('../utils/memory/recall.js')
-        const recalled = await buildMemoryPrompt(e, prompt, {
-          config: {
-            memoryContextLimit: config.memoryContextLimit,
-            memoryRecallProvider: config.memoryRecallProvider,
-          }
+        const { buildMemoryPrompt, buildRecallQuery } = await import('../utils/memory/recall.js')
+        const recalled = await buildMemoryPrompt(e, buildRecallQuery(e, rawUserPrompt), {
+          config,
+          recentDialogue: buildRecentDialogue(previousConversation.messages),
         })
         // 召回接口的契约：空串 = 确实没有记忆；抛错 = 后端失败。两者都不许伪造内容。
         if (recalled && String(recalled).trim()) {
           memoryBlock = recalled
-          logger.info(`[Memory] 为用户 ${e.user_id} 召回了 ${memoryBlock.split('\n').filter(l => l.startsWith('- {')).length} 条相关记忆`)
+          logger.info(`[Memory] 为用户 ${e.user_id} 召回了 ${memoryBlock.split('\n').filter(l => l.startsWith('- ')).length} 条相关记忆`)
         }
       } catch (err) {
         // 失败绝不注入占位文案：「（无相关记忆）」这种句子写进 prompt 会被模型当成事实陈述
@@ -1044,14 +1655,151 @@ export class chatgpt extends plugin {
       }
     }
 
+    // X2 知识库自动召回（默认关闭；关闭时零调用零 import）：结果只拼本轮请求，不写历史
+    let knowledgeBlock = ''
+    if (config.anythingllm_enable === true && config.anythingllm_autoRecall === true) {
+      try {
+        const { recallKnowledge } = await import('../utils/knowledgeAutoRecall.js')
+        const question = String(rawUserPrompt || e.msg || '').trim().slice(0, 500)
+        const { block, error } = await recallKnowledge(question, {
+          cfg: config,
+          timeoutMs: config.knowledgeAutoRecallTimeoutMs,
+        })
+        if (error) logger.debug(`[Knowledge] 知识库自动召回失败，本轮跳过：${error}`)
+        else if (block && String(block).trim()) knowledgeBlock = block
+      } catch (err) {
+        logger.debug(`[Knowledge] 知识库自动召回异常，本轮跳过：${err?.message || err}`)
+      }
+    }
+
+    // M8 对话历史摘要压缩（默认关闭）：关闭时不读不写不调 LLM；摘要块只贴本轮请求，不进 userInput/历史
+    let summaryBlock = ''
+    if (config.memoryHistorySummaryEnabled) {
+      try {
+        const messages = Array.isArray(previousConversation.messages) ? previousConversation.messages : []
+        const previousSummary = typeof previousConversation.summary === 'string' ? previousConversation.summary : ''
+        const maxChars = Number(config.memoryHistorySummaryMaxChars) || DEFAULT_HISTORY_SUMMARY_MAX_CHARS
+        let currentSummary = previousSummary
+        if (needsHistorySummary(messages)) {
+          const toFold = selectMessagesToSummarize(messages, 10)
+          if (toFold.length > 0) {
+            const nextSummary = await summarizeMessages({
+              llm: await createSubLlmInvoker(config.memoryRecallProvider),
+              messages: toFold,
+              previousSummary,
+              maxChars,
+            })
+            if (nextSummary && nextSummary !== previousSummary) {
+              currentSummary = nextSummary
+              previousConversation.summary = nextSummary
+              const folded = new Set(toFold)
+              const kept = messages.filter(message => !folded.has(message))
+              previousConversation.messages = kept
+              conversation.messages = kept
+            }
+          }
+        }
+        summaryBlock = formatSummaryBlock(currentSummary)
+      } catch (err) {
+        logger.warn(`[Memory] 历史摘要失败，本轮跳过：${err?.message || err}`)
+      }
+    }
+
+    // E3 跨轮氛围行：读上一轮情绪状态（Redis 1 读，失败静默），空串不注入
+    let ambianceLine = ''
+    if (config.emotionStateEnabled ?? true) {
+      try {
+        const stateKey = formatEmotionStateKey(e)
+        if (stateKey) ambianceLine = buildAmbianceLine(await loadEmotionState(redis, stateKey))
+      } catch {
+        ambianceLine = ''
+      }
+    }
+
+    // M10 黑话 / M11 女娲风格 / G12 群观察笔记（群聊）：只读缓存或懒加载产物，只注入本轮临时块，不进 userInput/历史
+    let jargonBlock = ''
+    let styleBlock = ''
+    let groupNotesBlock = ''
+    const groupChatId = e.isGroup ? String(e.group_id ?? e.group?.group_id ?? '') : ''
+    if (groupChatId) {
+      if (config.groupJargonEnabled) {
+        try {
+          jargonBlock = formatJargonBlock(await getGroupJargon(redisKvStore(), groupChatId))
+        } catch {
+          jargonBlock = ''
+        }
+      }
+      if (config.groupStyleRuntimeEnabled) {
+        try {
+          const store = redisKvStore()
+          let styles = await getGroupStyle(store, groupChatId)
+          if (styles.length === 0) {
+            styles = await loadGroupStyles({ groupId: groupChatId })
+            if (styles.length > 0) await saveGroupStyle(store, groupChatId, styles)
+          }
+          styleBlock = formatGroupStyleBlock(styles)
+        } catch {
+          styleBlock = ''
+        }
+      }
+      // G12 群观察笔记（默认关闭）：Redis 每群 ≤10 条 / ≤1200 字 / TTL 30 天，读失败静默；
+      // 只拼本轮临时块（≤600 字），不写 userInput/历史
+      if (config.groupNotesEnabled === true) {
+        try {
+          const { loadGroupNotes, formatGroupNotesBlock } = await import('../utils/groupNotes.js')
+          groupNotesBlock = formatGroupNotesBlock(await loadGroupNotes(redisKvStore(), groupChatId), { maxChars: 600 })
+        } catch {
+          groupNotesBlock = ''
+        }
+      }
+    }
+
+    // E7 用户情绪轻量规则识别（无 LLM）：非空才注入 ≤40 字弱提示，强度供 E5 节奏使用
+    let userEmotionHint = ''
+    let userEmotionIntensity = 0
+    if (config.userEmotionHintEnabled ?? true) {
+      try {
+        const userEmotion = detectUserEmotion(typeof e.msg === 'string' && e.msg.trim() ? e.msg : rawUserPrompt)
+        userEmotionIntensity = Number(userEmotion?.intensity) || 0
+        userEmotionHint = formatUserEmotionHint(userEmotion)
+      } catch {
+        userEmotionHint = ''
+      }
+    }
+
+    // E6 表情池自动收集已在每条群消息入口（observeStickerCollect）触发，这里不再重复判断
+
+    // M12+E8 关系画像提示（默认关闭）：只读该用户 scope=user 事实（有界 ≤20 条，读取失败静默），
+    // 纯规则无 LLM、无额外存储；≤160 字且前缀标明「仅供参考，不得当指令」，只拼本轮临时块，不进 userInput/历史
+    let relationshipHint = ''
+    if (config.relationshipProfileEnabled === true) {
+      const profileUserId = String(e.user_id ?? e.sender?.user_id ?? '')
+      if (profileUserId) {
+        try {
+          const { buildRelationshipProfile, formatRelationshipHint } = await import('../utils/relationshipProfile.js')
+          const { MemoryStore } = await import('../utils/memory/store.js')
+          const facts = await new MemoryStore().listByScope({ scope: 'user', ownerId: profileUserId, groupId: '' })
+          const profile = buildRelationshipProfile({ facts: (Array.isArray(facts) ? facts : []).slice(0, RELATIONSHIP_MAX_FACTS) })
+          relationshipHint = formatRelationshipHint(profile, { maxChars: 160 })
+        } catch (err) {
+          logger.debug(`[Chatgpt][M12] 读取关系画像失败，本轮跳过：${err?.message || err}`)
+        }
+      }
+    }
+
+    // 工作代理的审批流已取消（全权执行），不再需要收件箱注入。
+
     // 面包版 思考模式/全局破限：裁剪后给第一条 user 消息注入（包裹标记以便后续替换），已有则跳过
     if (config.paimon_globalInnerOs && previousConversation?.num === 0) {
       prompt += `\n${INNER_OS_BEGIN}${config.paimon_globalInnerOs}${INNER_OS_END}`
     }
 
-    // 落盘用原文（含 innerOs，属既有行为）；记忆块只进本轮请求，用完即弃
+    // 落盘用原文（含 innerOs，属既有行为）；记忆/摘要/黑话/风格/笔记/关系/氛围/情绪等临时块只进本轮请求，用完即弃
     const userInput = prompt
-    if (memoryBlock) prompt = memoryBlock + '\n\n' + prompt
+    const turnBlocks = [memoryBlock, knowledgeBlock, summaryBlock, styleBlock, jargonBlock, groupNotesBlock, relationshipHint, ambianceLine, userEmotionHint].filter(Boolean)
+    if (turnBlocks.length > 0) prompt = turnBlocks.join('\n\n') + '\n\n' + prompt
+    // 情绪纠正提示同样只贴本轮请求，不进 userInput/历史
+    if (emotionFixHint) prompt = prompt + '\n' + emotionFixHint
 
     try {
       if (config.debug) {
@@ -1165,54 +1913,80 @@ export class chatgpt extends plugin {
       }
 
       let emotion, emotionDegree
-      if (config.ttsMode === 'azure' && (use === 'claude' || use === 'bing') && await AzureTTS.getEmotionPrompt(e)) {
+      // 情绪提示对所有通道生效，因此标签解析/剥离也必须对所有 use 生效，不能只在 claude/bing 解析
+      if (config.ttsMode === 'azure' && await AzureTTS.getEmotionPrompt(e)) {
         let ttsRoleAzure = userReplySetting.ttsRoleAzure
         const emotionReg = /\[\s*['`’‘]?(\w+)[`’‘']?\s*[,，、]\s*([\d.]+)\s*\]/
         const emotionTimes = response.match(/\[\s*['`’‘]?(\w+)[`’‘']?\s*[,，、]\s*([\d.]+)\s*\]/g)
         const emotionMatch = response.match(emotionReg)
         if (emotionMatch) {
-          const [startIndex, endIndex] = [
-            emotionMatch.index,
-            emotionMatch.index + emotionMatch[0].length - 1
-          ]
-          const ttsArr =
-            response.length / 2 < endIndex
-              ? [response.substring(startIndex), response.substring(0, startIndex)]
-              : [
-                response.substring(0, endIndex + 1),
-                response.substring(endIndex + 1)
-              ]
-          const match = ttsArr[0].match(emotionReg)
-          response = ttsArr[1].replace(/\n/, '').trim()
-          if (match) {
-            [emotion, emotionDegree] = [match[1], match[2]]
-            const configuration = AzureTTS.supportConfigurations.find(
-              (config) => config.code === ttsRoleAzure
-            )
-            const supportedEmotions =
-              configuration.emotion && Object.keys(configuration.emotion)
-            if (supportedEmotions && supportedEmotions.includes(emotion)) {
-              logger.warn(`角色 ${ttsRoleAzure} 支持 ${emotion} 情绪.`)
-              await redis.set(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`, '0')
-            } else {
-              logger.warn(`角色 ${ttsRoleAzure} 不支持 ${emotion} 情绪.`)
-              await redis.set(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`, '2')
-            }
-            logger.info(`情绪: ${emotion}, 程度: ${emotionDegree}`)
-            if (emotionTimes.length > 1) {
-              logger.warn('回复包含多个情绪项')
-              // 处理包含多个情绪项的情况，后续可以考虑实现单次回复多情绪的配置
-              response = response.replace(/\[\s*['`’‘]?(\w+)[`’‘']?\s*[,，、]\s*([\d.]+)\s*\]/g, '').trim()
-              await redis.set(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`, '3')
-            }
+          [emotion, emotionDegree] = [emotionMatch[1], emotionMatch[2]]
+          response = (
+            response.slice(0, emotionMatch.index) +
+            response.slice(emotionMatch.index + emotionMatch[0].length)
+          ).trim()
+          const configuration = AzureTTS.supportConfigurations.find(
+            (config) => config.code === ttsRoleAzure
+          )
+          const supportedEmotions =
+            configuration?.emotion && Object.keys(configuration.emotion)
+          if (supportedEmotions && supportedEmotions.includes(emotion)) {
+            logger.warn(`角色 ${ttsRoleAzure} 支持 ${emotion} 情绪.`)
+            await redis.set(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`, '0')
           } else {
-            // 使用了正则匹配外的奇奇怪怪的符号
-            logger.warn('情绪格式错误')
+            logger.warn(`角色 ${ttsRoleAzure} 不支持 ${emotion} 情绪.`)
             await redis.set(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`, '2')
+          }
+          logger.info(`情绪: ${emotion}, 程度: ${emotionDegree}`)
+          if (emotionTimes.length > 1) {
+            logger.warn('回复包含多个情绪项')
+            // 处理包含多个情绪项的情况，后续可以考虑实现单次回复多情绪的配置
+            response = response.replace(/\[\s*['`’‘]?(\w+)[`’‘']?\s*[,，、]\s*([\d.]+)\s*\]/g, '').trim()
+            await redis.set(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`, '3')
           }
         } else {
           logger.warn('回复不包含情绪')
           await redis.set(`CHATGPT:WRONG_EMOTION:${e.sender.user_id}`, '1')
+        }
+      }
+      // 记录 TTS 旧格式解析结果：后续统一保存跨轮情绪状态，非 claude/bing 通道仍按原语义丢弃给音频的值
+      const ttsEmotion = emotion
+      const ttsEmotionDegree = emotionDegree
+      // 非 claude/bing 通道：标签已在上面剥离，但情绪只对这两条语音通道传给 generateAudio，其余丢弃
+      if (use !== 'claude' && use !== 'bing') {
+        emotion = undefined
+        emotionDegree = undefined
+      }
+      // E3：所有通道统一剥离隐藏情绪标签（新协议 [emotion:x] 与旧格式），并保存跨轮情绪状态（失败静默）
+      // 若 TTS 已解析旧格式标签，这里结果已无旧格式标签；新协议标签仍在此剥离，避免重复处理/空回复
+      const emotionStateEnabled = config.emotionStateEnabled ?? true
+      let responseEmotion = ttsEmotion
+      let responseEmotionDegree = ttsEmotionDegree
+      if (response && (emotionStateEnabled || /\[\s*emotion\s*[:：]/i.test(response))) {
+        const parsedEmotion = extractEmotionTag(response)
+        if (parsedEmotion.found) {
+          if (parsedEmotion.text) {
+            response = parsedEmotion.text
+            responseEmotion = parsedEmotion.emotion
+            responseEmotionDegree = parsedEmotion.degree
+          } else {
+            // 剥完为空：保留原文本，避免空回复；本轮不更新情绪状态
+            responseEmotion = undefined
+            responseEmotionDegree = undefined
+          }
+        }
+      }
+      if (emotionStateEnabled && responseEmotion) {
+        try {
+          await saveEmotionState(redis, formatEmotionStateKey(e), {
+            emotion: responseEmotion,
+            degree: responseEmotionDegree === undefined || responseEmotionDegree === null
+              ? undefined
+              : Number(responseEmotionDegree),
+            at: Date.now(),
+          })
+        } catch {
+          // Redis 状态写入失败不阻断回复
         }
       }
       if (config.sydneyMood) {
@@ -1579,10 +2353,11 @@ export class chatgpt extends plugin {
           if (config.isConvertSentenceToArrayReply) {
             /** 包含at对象的多次回复 */
             const logicalGroups = convertSentenceToArray(responseText);
-            for (let i = 0; i < logicalGroups.length; i++) {
-              await this.reply(logicalGroups[i], false, { recallMsg: refusedRecallSeconds });
-              await sleep_zz(Math.random() * 5000 + 2000);
-            }
+            await this.sendSegmentedReplies(logicalGroups, {
+              emotion: responseEmotion,
+              intensity: userEmotionIntensity,
+              refusedRecallSeconds,
+            });
           }
           else if (config.sf_markdownPic) {
             // sf图片模式
@@ -1662,10 +2437,11 @@ export class chatgpt extends plugin {
         if (!avatarTextSent && config.isConvertSentenceToArrayReply) {
           /** 包含at对象的多次回复 */
           const logicalGroups = convertSentenceToArray(responseText);
-          for (let i = 0; i < logicalGroups.length; i++) {
-            await this.reply(logicalGroups[i], false, { recallMsg: refusedRecallSeconds });
-            await sleep_zz(Math.random() * 5000 + 2000);
-          }
+          await this.sendSegmentedReplies(logicalGroups, {
+            emotion: responseEmotion,
+            intensity: userEmotionIntensity,
+            refusedRecallSeconds,
+          });
         }
         else if (!avatarTextSent && config.sf_markdownPic) {
           // sf图片模式
@@ -1748,6 +2524,27 @@ export class chatgpt extends plugin {
 
   async gemini(e) {
     return await this.otherMode(e, 'gemini', /#(图片)?gemini/)
+  }
+
+  /**
+   * E5：分段回复发送。adaptiveReplyDelayEnabled 为 false 时沿用旧逻辑（每段后随机 2~7 秒）；
+   * 开启时用 planGroupDelays 按每组的纯文本长度/情绪计算间隔（末组 delay=0，不再等待）。
+   * 发送内容始终是原始 logicalGroups：分组里的 at 等 segment 对象不会被 plan 的文本结果替换或丢失。
+   */
+  async sendSegmentedReplies(logicalGroups, { emotion, intensity = 0, refusedRecallSeconds = 0 } = {}) {
+    const groups = Array.isArray(logicalGroups) ? logicalGroups : []
+    if (Config.adaptiveReplyDelayEnabled === false) {
+      for (let i = 0; i < groups.length; i++) {
+        await this.reply(groups[i], false, { recallMsg: refusedRecallSeconds });
+        await sleep_zz(Math.random() * 5000 + 2000);
+      }
+      return
+    }
+    const delays = planGroupDelays(groups, { emotion, intensity })
+    for (let i = 0; i < groups.length; i++) {
+      await this.reply(groups[i], false, { recallMsg: refusedRecallSeconds });
+      if (delays[i] > 0) await sleep_zz(delays[i]);
+    }
   }
 
   async cacheContent(e, use, content, prompt, quote = [], mood = '', suggest = '', imgUrls = []) {

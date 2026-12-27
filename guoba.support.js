@@ -325,6 +325,34 @@ export function supportGuoba() {
           }
         },
         {
+          label: '情感与回复节奏',
+          component: 'Divider'
+        },
+        {
+          field: 'emotionStateEnabled',
+          label: '跨轮情绪状态',
+          bottomHelpMessage: '在稳定 system 追加隐藏情绪标签协议（[emotion:开心]，对外文本会剥离），并把上一轮情绪存入 Redis（每轮 1 读 1 写、值约 60B、TTL 1800 秒）作为本轮氛围提示；关闭后协议与状态读写逐字节不加',
+          component: 'Switch'
+        },
+        {
+          field: 'emotionGuidelineEnabled',
+          label: '人设情绪回应准则',
+          bottomHelpMessage: '在稳定 system 追加固定的人设情绪回应准则（纯常量、不含动态内容、不影响缓存前缀）；关闭后不追加',
+          component: 'Switch'
+        },
+        {
+          field: 'adaptiveReplyDelayEnabled',
+          label: '分段回复节奏',
+          bottomHelpMessage: '开启分段回复时按回复情绪与段长计算每段之间的等待（下限 0.8s / 上限 3.5s / 总上限 9s，最后一段不等待），替代原先固定随机 2~7 秒；纯函数无额外内存与网络开销，关闭则沿用原逻辑',
+          component: 'Switch'
+        },
+        {
+          field: 'userEmotionHintEnabled',
+          label: '用户情绪提示',
+          bottomHelpMessage: '用本地词表对用户本轮原话做轻量情绪识别（无 LLM、无 IO、不建缓存），非中性时本轮请求追加一句 ≤40 字弱提示（标注规则判断仅供参考），不写历史；识别强度也用于分段回复节奏',
+          component: 'Switch'
+        },
+        {
           label: '输入控制',
           component: 'Divider'
         },
@@ -383,6 +411,34 @@ export function supportGuoba() {
           label: '提示词缓存保留时长',
           bottomHelpMessage: '仅对 OpenAI 兼容（Chat API）通道生效，交给支持的上游把前缀缓存保留更久。填 24h 表示尽量保留一天，填 in_memory 表示只留在内存（较短），留空则关闭。上游若不认这个参数，插件会自动去掉它重试并记住该通道，不会导致对话失败',
           component: 'Input'
+        },
+        {
+          field: 'claudePromptCacheTtl',
+          label: 'Claude 历史缓存时长',
+          bottomHelpMessage: '仅对 Claude 通道生效。5m 为默认；群聊相邻两轮常超过 5 分钟时可选 1h（写入费更贵，约 2 倍，连续读取 3 次即回本）。第三方 Anthropic 兼容端点不认 ttl 时，插件会自动去掉 ttl 重试并记住该通道',
+          component: 'Select',
+          componentProps: {
+            options: [
+              { label: '5 分钟（默认）', value: '5m' },
+              { label: '1 小时（长间隔群聊）', value: '1h' }
+            ]
+          }
+        },
+        {
+          field: 'cachePrefixStatsEnabled',
+          label: '缓存前缀统计',
+          bottomHelpMessage: '默认关闭。仅进程内存统计（不落盘、不写 Redis），最多 200 条前缀键 / 6 小时过期，常驻约 40KB；只记 token 计数与前缀短哈希，不保存 system/tools 原文。开启后主人可用 #缓存统计 查看全局命中率、按模型与前缀 Top，用 #缓存统计 重置 清空',
+          component: 'Switch'
+        },
+        {
+          field: 'toolResultMaxChars',
+          label: '工具结果回填上限',
+          bottomHelpMessage: '单位：字符。工具返回超过该长度时，只把「头 70% + 尾 30%」回填给模型，中间写明截断信息，避免下一轮输入暴涨；合并转发与落库仍用原始结果。填 0 表示不限制',
+          component: 'InputNumber',
+          componentProps: {
+            min: 0,
+            step: 1000
+          }
         },
         {
           label: '输入控制Dev',
@@ -545,6 +601,12 @@ export function supportGuoba() {
           componentProps: {
             options: [{ label: '不启用', value: '' }, ...providerOptions]
           }
+        },
+        {
+          field: 'providerLoadBalanceEnabled',
+          label: '模型负载均衡（X3，默认关闭）',
+          bottomHelpMessage: '默认关闭，请求路径与原先一致。开启后，只有当「同协议且同模型」的提供商条目 ≥2 个（且配置了密钥、未处于失败冷却）时才按当前占用与健康分数选路，选中后在进程内租约表占位（上限 500 条 / TTL 2 分钟，约数十 KB，无定时器），请求结束即释放；只有 1 个可用条目时不改选，不会把对话切到不同模型的条目',
+          component: 'Switch'
         },
         {
           field: 'mediaRecognitionSource',
@@ -1461,6 +1523,18 @@ export function supportGuoba() {
           }
         },
         {
+          field: 'toolActivationMode',
+          label: '工具按需激活',
+          bottomHelpMessage: '默认关闭（off）保持现状。开启（on）后减少每轮随请求发送的工具定义 token：非核心工具需模型先按组调用激活工具才会出现在后续轮次；首次使用工具需模型先激活（多一轮往返）。激活表仅进程内存，最多 500 条会话 / 30 分钟过期，不落盘',
+          component: 'Select',
+          componentProps: {
+            options: [
+              { label: '关闭（off，默认）', value: 'off' },
+              { label: '开启（on）', value: 'on' }
+            ]
+          }
+        },
+        {
           field: 'enableForceToolKeywords',
           label: '启用关键词强制工具',
           bottomHelpMessage: '命中下方关键词时强制调用工具；目前支持 API、Gemini 接口。已知 DeepSeek 模型不支持。',
@@ -1704,6 +1778,33 @@ export function supportGuoba() {
           component: 'Switch'
         },
         {
+          label: '表情池自动收集（E6）',
+          component: 'Divider'
+        },
+        {
+          field: 'stickerAutoCollectEnabled',
+          label: '表情池自动收集',
+          bottomHelpMessage: '默认关闭。开启后在群聊收到图片消息时后台把图片收进 data/chatgpt/stickerPool/<情绪>/，并注册 sendSticker 工具按情绪发图；磁盘总上限 50MB、单图 5MB、每个情绪最多 100 张，内存无常驻缓存；收集失败只 warn 不影响对话',
+          component: 'Switch'
+        },
+        {
+          field: 'stickerPoolMaxPerEmotion',
+          label: '每个情绪最大张数',
+          bottomHelpMessage: '每个情绪目录最多保留的图片数，默认 100 张（硬上限 100）；超出时拒绝新图、不删除旧图',
+          component: 'InputNumber',
+          componentProps: {
+            min: 1,
+            max: 100,
+            step: 1
+          }
+        },
+        {
+          field: 'stickerPoolVlmLabelEnabled',
+          label: '表情池 VLM 打标（高资源）',
+          bottomHelpMessage: '默认关闭。当前集成未接入视觉模型，开启不会产生 VLM 调用，图片仍按目录/手动情绪归类；若后续注入外部视觉模型，每张新图会调用一次（高外部调用成本，2G 小内存/省钱部署保持关闭）',
+          component: 'Switch'
+        },
+        {
           field: 'switch_atOtherUserTool',
           label: '工具新增-at群友',
           bottomHelpMessage: '新增主动At其他群友的工具；推荐仅在 “全局-At群友-提示词版” 无法生效时启用',
@@ -1929,6 +2030,100 @@ export function supportGuoba() {
           }
         },
         {
+          label: '记忆增强（默认关闭，高资源）',
+          component: 'Divider'
+        },
+        {
+          field: 'memoryHistorySummaryEnabled',
+          label: '对话历史摘要压缩',
+          bottomHelpMessage: '默认关闭。开启后当会话历史超过 30 条且可折叠旧消息 ≥8 条时，调用一次 LLM 把较早对话压缩为摘要（输出 ≤1200 字），并从历史移除被折叠的旧消息（保留最近 10 条）；摘要只贴本轮请求不写历史。会产生 LLM 调用与 token 消耗',
+          component: 'Switch'
+        },
+        {
+          field: 'memoryHistorySummaryMaxChars',
+          label: '摘要最大字数',
+          bottomHelpMessage: '历史摘要输出上限，默认 1200 字；开启对话历史摘要压缩后生效',
+          component: 'InputNumber',
+          componentProps: {
+            min: 200,
+            max: 4000,
+            step: 100
+          }
+        },
+        {
+          field: 'memoryIncrementalExtractEnabled',
+          label: '当天增量提炼',
+          bottomHelpMessage: '默认关闭。开启后调度器每 10 分钟检查一次已结束的当天时间段，窗口内原文达到阈值或到间隔时触发一次 LLM 提炼（分片受 token 上限约束）；会持续产生 LLM 调用',
+          component: 'Switch'
+        },
+        {
+          field: 'memoryIncrementalIntervalMinutes',
+          label: '增量窗口（分钟）',
+          bottomHelpMessage: '当天增量提炼的时间段长度，默认 120 分钟；只处理已结束的时间段，修改后即时生效',
+          component: 'InputNumber',
+          componentProps: {
+            min: 10,
+            max: 720,
+            step: 10
+          }
+        },
+        {
+          field: 'memoryIncrementalMinRows',
+          label: '增量最少原文条数',
+          bottomHelpMessage: '窗口内原文少于该条数且距上次提炼不足一个窗口时跳过，默认 200 条；行数累计到阈值后即使未到间隔也会提炼',
+          component: 'InputNumber',
+          componentProps: {
+            min: 1,
+            step: 10
+          }
+        },
+        {
+          field: 'memoryEmbeddingEnabled',
+          label: '向量混合召回',
+          bottomHelpMessage: '默认关闭。开启后每轮对话会对候选记忆调用外部 embedding 服务做语义混合排序（需填写下方地址）；单批最多 32 条、超时 8 秒、失败自动回退字面匹配。进程内向量缓存按条数上限淘汰（默认 300 条约占 1.8MB，硬上限 500 条约 3MB），2G 内存/弱网部署建议保持关闭',
+          component: 'Switch'
+        },
+        {
+          field: 'memoryEmbeddingBaseUrl',
+          label: 'Embedding 服务地址',
+          bottomHelpMessage: 'OpenAI 兼容的 /embeddings 服务基址（如 https://api.openai.com/v1）；留空时即使开启向量混合召回也不发起请求',
+          component: 'Input'
+        },
+        {
+          field: 'memoryEmbeddingApiKey',
+          label: 'Embedding 服务密钥',
+          bottomHelpMessage: '调用 embedding 服务的 API Key，可留空（由服务端自行鉴权时）',
+          component: 'InputPassword'
+        },
+        {
+          field: 'memoryEmbeddingModel',
+          label: 'Embedding 模型',
+          bottomHelpMessage: '默认 text-embedding-3-small；模型名参与缓存键，改动后旧缓存自动失效',
+          component: 'Input'
+        },
+        {
+          field: 'memoryEmbeddingTimeoutMs',
+          label: 'Embedding 超时（毫秒）',
+          bottomHelpMessage: '单批 embedding 请求超时，默认 8000 毫秒；超时/失败自动回退文字匹配，不阻断主对话',
+          component: 'InputNumber',
+          componentProps: {
+            min: 1000,
+            max: 60000,
+            step: 1000
+          }
+        },
+        {
+          field: 'memoryEmbeddingCacheMax',
+          label: '向量缓存条数上限',
+          bottomHelpMessage: '进程内向量缓存最多保留多少条（默认 300，硬上限 500），超过按最旧淘汰且 24 小时过期；按 1536 维估算，约 6KB/条，300 条约 1.8MB',
+          component: 'InputNumber',
+          componentProps: {
+            min: 10,
+            max: 500,
+            step: 10
+          }
+        },
+        {
           field: 'memoryGroupCapture.groups',
           label: '授权采集群',
           bottomHelpMessage: '群聊采集必须由 Bot 主人在此显式授权或群内 #群记忆开启；只有选中的群会被采集，仅采集非指令、非Bot纯文本；面板取消选中或群内 #群记忆关闭 都只停止采集，不删数据；记忆按下面的关闭保留天数到期清理，要立刻清用 #清理无效记忆',
@@ -1980,6 +2175,109 @@ export function supportGuoba() {
         //   }
         // },
         // MEMORY_INPUT_TOKEN_LIMIT 提炼/压缩记忆输入上限 已改为 50K Token 常量
+        {
+          label: '跨群记忆与关系画像（Batch 4，默认关闭）',
+          component: 'Divider'
+        },
+        {
+          field: 'crossGroupPromotionMinGroups',
+          label: '跨群提升最小群数',
+          bottomHelpMessage: '默认 2。主人私聊/群聊发「#跨群记忆提升」按该阈值预览（只读不写），发「#跨群记忆提升 确认」才真正写入跨群个人记忆；没有后台扫描与定时器；读取该主人各界已授权群的 user_group 记忆（有界 ≤1000 条），同一条事实出现在 ≥N 个群才建议升级',
+          component: 'InputNumber',
+          componentProps: {
+            min: 2,
+            max: 10,
+            step: 1
+          }
+        },
+        {
+          field: 'relationshipProfileEnabled',
+          label: '关系画像与关系温度',
+          bottomHelpMessage: '默认关闭。开启后每轮对话读取该用户 scope=user 的事实（有界 ≤20 条）生成 ≤160 字关系参考提示，只拼进本轮请求临时块（不写历史、不进稳定 system）；纯规则无 LLM、无额外存储；关闭时零读取零调用',
+          component: 'Switch'
+        },
+        {
+          label: '工作代理（仅主人 · 服务器运维 + 办公干活）',
+          component: 'Divider'
+        },
+        {
+          field: 'enableServerOps',
+          label: '启用工作代理',
+          bottomHelpMessage: '仅 Bot 主人可用：开启后（并开启「智能模式」）主人在对话里直接提需求即可，主 bot 会调用 work_agent 把任务交给工作代理执行（运维、读写文件、写脚本、查网页、生成/读取办公文档并发文件）。固定全权执行：除 rm -rf /、mkfs、dd 写块设备、fork 炸弹等硬拒命令外都直接执行，不再有命令与审批号；修改后即时生效',
+          component: 'Switch'
+        },
+        {
+          field: 'workAgentProviderId',
+          label: '工作代理使用的模型供应商',
+          bottomHelpMessage: '在锅巴「模型提供商」里配好后在这里选一个给工作代理用；留空 = 跟随全局默认对话模型。可选不同供应商给工作代理单独用（例如更强的模型或更便宜的模型）',
+          component: 'Select',
+          componentProps: {
+            options: [{ label: '跟随全局默认对话模型', value: '' }, ...providerOptions]
+          }
+        },
+        {
+          field: 'workAgentMaxSteps',
+          label: '工作代理最大执行步数',
+          bottomHelpMessage: '单次任务最多执行多少步（1–20，默认 10）。每步是一次模型调用，步数越大能做的事越多、消耗 token 也越多',
+          component: 'InputNumber',
+          componentProps: {
+            min: 1,
+            max: 20,
+            step: 1
+          }
+        },
+        {
+          field: 'serverOpsAllowGroup',
+          label: '允许群聊使用',
+          bottomHelpMessage: '默认关闭：仅私聊可用。开启后主人在群聊也能让工作代理干活——群内可能误触，且工具清单随场景变化会让该群会话缓存前缀分叉一次',
+          component: 'Switch'
+        },
+        {
+          field: 'serverOpsWorkdir',
+          label: '默认工作目录',
+          bottomHelpMessage: '留空 = 进程当前目录；shell 命令与相对路径文件读写都以此为基准，cwd 参数必须是已存在目录',
+          component: 'Input',
+          componentProps: {
+            placeholder: '/opt/app'
+          }
+        },
+        {
+          field: 'serverOpsTimeoutSeconds',
+          label: '命令默认超时（秒）',
+          bottomHelpMessage: '单条 shell 命令默认超时 1–300 秒；超时会杀掉整棵进程树并返回 timed_out',
+          component: 'InputNumber',
+          componentProps: {
+            min: 1,
+            max: 300,
+            step: 1
+          }
+        },
+        {
+          field: 'serverOpsMaxOutputChars',
+          label: '输出回填上限（字符）',
+          bottomHelpMessage: '工具输出与网页抓取回填模型的最大字符数（≥1000），超出截断并标注',
+          component: 'InputNumber',
+          componentProps: {
+            min: 1000,
+            step: 1000
+          }
+        },
+        {
+          field: 'serverOpsAuditRetentionDays',
+          label: '审计保留天数',
+          bottomHelpMessage: '审计日志按天写在 data/chatgpt/serverOps/audit-YYYY-MM-DD.jsonl，超过保留天数的文件在下次写入时清理（≥1）',
+          component: 'InputNumber',
+          componentProps: {
+            min: 1,
+            step: 1
+          }
+        },
+        {
+          field: 'serverOpsRedactSecrets',
+          label: '脱敏密钥与口令',
+          bottomHelpMessage: '对命令、输出与审计统一脱敏：sk-*、ghp_*、Bearer <token>、token/password/api_key/authorization 赋值与 --password 参数',
+          component: 'Switch'
+        },
         {
           label: 'MCP',
           component: 'Divider'
@@ -2261,6 +2559,211 @@ export function supportGuoba() {
           componentProps: {
             placeholder: '留空则不补充'
           }
+        },
+        {
+          field: 'groupReplyReplyProbability',
+          label: '判断触发概率',
+          bottomHelpMessage: '取值 0~1，默认 1（每轮都评估，保持现状）。小于 1 时每轮判断前先掷骰，未命中就跳过本次评估并累计欠债（可大幅省下判断模型的调用次数）；跳过时待判断消息会保留到下一轮',
+          component: 'InputNumber',
+          componentProps: {
+            min: 0,
+            max: 1,
+            step: 0.05
+          }
+        },
+        {
+          field: 'groupReplyMaxDebt',
+          label: '欠债上限',
+          bottomHelpMessage: '概率跳过评估时欠债 +1，欠债达到该上限（默认 2）强制评估一次并清零，避免一直不评估把话题拖凉；范围 1~10',
+          component: 'InputNumber',
+          componentProps: {
+            min: 1,
+            max: 10,
+            step: 1
+          }
+        },
+        {
+          field: 'groupReplySilentCheckMinutes',
+          label: '静默查看间隔（分钟）',
+          bottomHelpMessage: '仅在「判断触发概率」小于 1 时生效：Bot 长时间未发言且已满该间隔（默认 30 分钟）时，额外触发一次低优先级判断，避免冷场后彻底不接话；填 0 关闭，最长 1440',
+          component: 'InputNumber',
+          componentProps: {
+            min: 0,
+            max: 1440,
+            step: 1
+          }
+        },
+        {
+          field: 'groupReplyColdStreak',
+          label: '连续冷场次数阈值',
+          bottomHelpMessage: 'Bot 发言后连续多少个周期（默认 2）无人接话即视为冷场：连续 N 次无人接话后，下一次判断跳过一轮；收到群友消息立即清零恢复；范围 1~10',
+          component: 'InputNumber',
+          componentProps: {
+            min: 1,
+            max: 10,
+            step: 1
+          }
+        },
+        {
+          field: 'groupReplyMergeWindowMs',
+          label: '同人消息合并窗口（毫秒）',
+          bottomHelpMessage: '同一人在该时间窗口（默认 10000 毫秒）内连发的多条消息合并成一个候选回复，正文按序拼接；填 0 关闭合并，每条消息各自成候选；最大 600000',
+          component: 'InputNumber',
+          componentProps: {
+            min: 0,
+            max: 600000,
+            step: 1000
+          }
+        },
+        {
+          label: '群黑话与说话风格（默认关闭）',
+          component: 'Divider'
+        },
+        {
+          field: 'groupJargonEnabled',
+          label: '群黑话学习与提示',
+          bottomHelpMessage: '默认关闭。开启后在群聊中读取本群黑话（Redis 键带 30 天 TTL，每群 ≤20 条）作为本轮临时提示（≤400 字，不写历史）；群消息到达计数阈值时后台调用一次 LLM 从近期 ≤60 条原文提炼黑话，不阻塞主对话、失败静默；可用下方阈值调整频率',
+          component: 'Switch'
+        },
+        {
+          field: 'groupJargonLearnIntervalMessages',
+          label: '黑话学习触发条数',
+          bottomHelpMessage: '群聊处理消息累计达到该条数（默认 100）时清零并后台提炼一次黑话；计数存 Redis 带 7 天 TTL；调小会增加 LLM 调用频率',
+          component: 'InputNumber',
+          componentProps: {
+            min: 10,
+            max: 2000,
+            step: 10
+          }
+        },
+        {
+          field: 'groupStyleRuntimeEnabled',
+          label: '女娲风格运行时注入',
+          bottomHelpMessage: '默认关闭。开启后在群聊读取已蒸馏的群友说话风格（先读 Redis 30 天缓存，空时懒加载 data/chatgpt/nuwa-skills 下现有蒸馏产物并缓存），注入本轮临时提示（≤400 字，不写历史）；只读产物不触发蒸馏与 LLM 调用',
+          component: 'Switch'
+        },
+        {
+          label: '群聊增强（Batch 3）',
+          component: 'Divider'
+        },
+        {
+          field: 'groupRulesResident',
+          label: '群规则记忆随快照常驻',
+          bottomHelpMessage: '默认开启。开启后把本群 group 作用域的群规则记忆（最多 3 条、≤300 字）拼进群记录快照末尾并随快照冻结缓存：只在快照重建时（约每 5 条新消息或 180 秒）查一次，不新增常驻内存，也不改变快照阈值与缓存键；需开启记忆系统且该群有群规则记忆',
+          component: 'Switch'
+        },
+        {
+          field: 'groupStrictTrigger',
+          label: '群触发收紧',
+          bottomHelpMessage: '默认关闭。开启后，群里消息 @ 了别人且没有叫 bot 名字/别名时不再触发第一人称呼叫；@bot 本人或正文叫到名字/别名仍正常触发',
+          component: 'Switch'
+        },
+        {
+          field: 'groupTriggerAliases',
+          label: 'Bot 别名表',
+          bottomHelpMessage: '可选，最多 10 个（超出忽略）。用于第一人称呼叫与收紧判定时识别 bot 的其它叫法（忽略大小写）；留空 = 只用「AI的第一人称」；纯配置无额外内存',
+          component: 'Select',
+          componentProps: {
+            mode: 'tags',
+            options: []
+          }
+        },
+        {
+          field: 'messageDebounceMs',
+          label: '群聊同人连发合并窗口（毫秒）',
+          bottomHelpMessage: '默认 0 关闭（走原路径无开销）。大于 0 时同一群同一人短时间连发的普通群消息会合并成一条再判定，@bot 与私聊不合并；每批 ≤5 条、最大等待 2500ms、去抖器最多 200 个会话 key（纯内存）、定时器 unref 不阻止退出',
+          component: 'InputNumber',
+          componentProps: {
+            min: 0,
+            max: 2000,
+            step: 100
+          }
+        },
+        {
+          field: 'quoteContextPrevEnabled',
+          label: '引用消息补前一条上下文',
+          bottomHelpMessage: '默认关闭。开启后引用他人消息时，会从原文存储读取被引用消息之前最近 1 条（正文截 ≤120 字）附在引用块后，只作用于本轮请求；每次引用多一次有界存储读取，失败静默',
+          component: 'Switch'
+        },
+        {
+          field: 'queuedMessagesEnabled',
+          label: '会话忙时新消息排队',
+          bottomHelpMessage: '默认关闭。开启后同一会话正在回复时到达的新消息不再直接丢弃，而是暂存队列（每会话 ≤5 条、每条 ≤800 字、TTL 60 秒、最多 200 个会话，纯内存最坏约 1.6MB），当前这一轮释放会话锁后合并成一轮处理；不新增定时器',
+          component: 'Switch'
+        },
+        {
+          label: '语音转写与群聊增强（Batch 4，默认关闭）',
+          component: 'Divider'
+        },
+        {
+          field: 'sttEnabled',
+          label: '语音消息转写（高资源）',
+          bottomHelpMessage: '默认关闭，关闭时零加载零调用。开启且填写了下方服务地址与密钥后，收到语音消息会把它转写成文字：转写文本会追加到本轮用户输入正文（不覆盖原 prompt），并随本轮用户消息一同保存到会话历史；音频上限 5MB（超限跳过）、单次超时由下项兜底，失败只记 debug 不阻断对话。会消耗外部 ASR 服务额度与流量',
+          component: 'Switch'
+        },
+        {
+          field: 'sttBaseUrl',
+          label: '语音转写服务地址',
+          bottomHelpMessage: 'OpenAI 兼容的语音转写服务基址（会请求 <地址>/audio/transcriptions，如 https://api.openai.com/v1）；留空时即使开启也不发起请求',
+          component: 'Input',
+          componentProps: {
+            placeholder: 'https://api.openai.com/v1'
+          }
+        },
+        {
+          field: 'sttApiKey',
+          label: '语音转写服务密钥',
+          bottomHelpMessage: '转写服务的 API Key（Bearer 鉴权）；与上方地址都非空才会生效',
+          component: 'InputPassword'
+        },
+        {
+          field: 'sttModel',
+          label: '转写模型名',
+          bottomHelpMessage: '默认 whisper-1；填服务端实际支持的转写模型名',
+          component: 'Input',
+          componentProps: {
+            placeholder: 'whisper-1'
+          }
+        },
+        {
+          field: 'sttTimeoutMs',
+          label: '转写超时（毫秒）',
+          bottomHelpMessage: '单次语音下载/转写超时，默认 20000 毫秒（最大 120000）；超时视为本轮无转写结果，不阻断对话',
+          component: 'InputNumber',
+          componentProps: {
+            min: 1000,
+            max: 120000,
+            step: 1000
+          }
+        },
+        {
+          field: 'groupReplyWaitForMoreMs',
+          label: '等对方说完再判断（毫秒）',
+          bottomHelpMessage: '默认 0 关闭，群聊自主回复的等待时间与现状逐毫秒一致。大于 0 时，同一人连续发言会在原静默窗口（10 秒）之外再多等这么久，总等待自本轮首次活动起不超过 30 秒；复用现有调度定时器，不新增每群定时器',
+          component: 'InputNumber',
+          componentProps: {
+            min: 0,
+            max: 60000,
+            step: 500
+          }
+        },
+        {
+          field: 'groupReplyMidWakeEnabled',
+          label: '发言后软唤醒（mid-wake）',
+          bottomHelpMessage: '默认关闭。开启后若 Bot 最近 60 秒内发过言、群友随后发了新消息（未 @ Bot）且当前没有待判断消息，允许复用现有静默查看/强制判断路径做一次低优先级软唤醒判断，每分钟最多 1 次，下次 Bot 发言即重置窗口；不新增定时器',
+          component: 'Switch'
+        },
+        {
+          field: 'groupNotesEnabled',
+          label: '群观察笔记（工具 + 注入）',
+          bottomHelpMessage: '默认关闭。开启后为智能模式注册 groupNotes 工具（仅群聊可用，可增删改查本群笔记），并在群聊每轮把本群笔记拼进本轮请求临时块（≤600 字，不写历史）；Redis 每群最多 10 条、单条 ≤200 字、总 ≤1200 字、TTL 30 天；关闭时零读取零注册',
+          component: 'Switch'
+        },
+        {
+          field: 'groupTopicSearchEnabled',
+          label: '群话题检索（工具）',
+          bottomHelpMessage: '默认关闭。开启后为智能模式注册 searchGroupTopics 工具（仅群聊可用，私聊调用返回提示）；每次调用按需读本群最近 ≤300 条原文与 ≤200 条群公共记忆做词面匹配，不引入常驻缓存；关闭时零注册',
+          component: 'Switch'
         },
         {
           label: '主动打招呼',
@@ -2776,6 +3279,24 @@ export function supportGuoba() {
             min: 60000,
             max: 3600000,
             step: 60000,
+            addonAfter: '毫秒'
+          }
+        },
+        {
+          field: 'anythingllm_autoRecall',
+          label: '自动召回知识库（高资源）',
+          bottomHelpMessage: '默认关闭。开启（且启用 AnythingLLM 知识库）后，每条触发对话在请求模型前额外调用 1 次 AnythingLLM 检索（外部 HTTP，AnythingLLM 侧可能再调 LLM/向量检索），总超时由下方控制；召回结果截 ≤1200 字只拼进本轮请求，不写历史、失败仅记 debug 不阻断；关闭时零调用零加载',
+          component: 'Switch'
+        },
+        {
+          field: 'knowledgeAutoRecallTimeoutMs',
+          label: '自动召回超时（毫秒）',
+          bottomHelpMessage: '自动召回单次总超时，默认 5000 毫秒；超时视为本轮无结果，不阻断对话，定时器 unref 不阻止进程退出',
+          component: 'InputNumber',
+          componentProps: {
+            min: 500,
+            max: 30000,
+            step: 500,
             addonAfter: '毫秒'
           }
         },

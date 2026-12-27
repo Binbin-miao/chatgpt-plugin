@@ -1,17 +1,19 @@
 import { resolveProvider, providerConfig } from '../utils/providers.js'
 import { conversationScopeOfKey } from '../utils/conversationKey.js'
 import { clearScopeHistory } from '../utils/conversationMigration.js'
-import { PROMPT_FIELDS, KEY_FIELDS, providerLabel, connectionVersion } from '../utils/providerProfiles.js'
+import { PROMPT_FIELDS, KEY_FIELDS, MODEL_FIELDS, providerLabel, connectionVersion } from '../utils/providerProfiles.js'
 import { createAttemptHistory, runProviderFallback, isContextOverflowError, trimForOverflow } from '../utils/providerFallback.js'
-import { classifyError, cooldownKeyOf, markKeyFailure, noteKeySuccess, retryAfterSecondsOf, selectStickyKey } from '../utils/providerHealth.js'
+import { classifyError, cooldownKeyOf, isCooling, markKeyFailure, noteKeySuccess, retryAfterSecondsOf, selectStickyKey, splitProviderKeys } from '../utils/providerHealth.js'
+import { createLeaseTracker, pickProvider } from '../utils/providerLoadBalancer.js'
 import {
   Config
 } from '../utils/config.js'
-import { mergeSystemPrompt, appendGroupAutoReplyPrompt, assembleStableSystem, assembleTurnContext } from './promptPlan.js'
+import { mergeSystemPrompt, assembleStableSystem, assembleTurnContext } from './promptPlan.js'
+import { createToolCallGuard, limitToolResult, stringifyToolResult, resolveToolName } from '../utils/toolCallPolicy.js'
+import { buildPromptCacheKey } from '../utils/openai/cacheKey.js'
 import McpManager from '../utils/mcp.js'
 import {
   extractContentFromFile,
-  formatDate,
   parseSourceImg,
   getUin,
   getUserData,
@@ -26,6 +28,7 @@ import { ClaudeAPIClient } from '../client/ClaudeAPIClient.js'
 import { getMessageById, upsertMessage } from '../utils/history.js'
 import { withContextInjection } from '../utils/contextInjection.js'
 import { shouldRebuildSnapshot, GROUP_SNAPSHOT_MIN_INTERVAL, REBUILD_MAX_AGE_MS } from '../utils/groupSnapshot.js'
+import { sanitizeContextText, formatGroupSnapshotText } from '../utils/groupSnapshotText.js'
 import { v4 as uuid } from 'uuid'
 import fetch from 'node-fetch'
 import { CustomGoogleGeminiClient } from '../client/CustomGoogleGeminiClient.js'
@@ -47,6 +50,8 @@ import { JinyanTool } from '../utils/tools/JinyanTool.js'
 import { KickOutTool } from '../utils/tools/KickOutTool.js'
 import { SetTitleTool } from '../utils/tools/SetTitleTool.js'
 import { GetGroupNoticeTool } from '../utils/tools/GetGroupNoticeTool.js'
+import { GroupNoteTool } from '../utils/tools/GroupNoteTool.js'
+import { GroupTopicSearchTool } from '../utils/tools/GroupTopicSearchTool.js'
 // import { GroupTodoTool } from '../utils/tools/GroupTodoTool.js' // 群待办暂停注册：协议端暂未实现读取接口，等支持后恢复（见 groupAdminToolMap 处注释）
 import { SerpIkechan8370Tool } from '../utils/tools/SerpIkechan8370Tool.js'
 import { azureSerpTool } from '../utils/tools/SerpTool.js'
@@ -87,6 +92,7 @@ import { GetPixivApiLoliconTool } from '../utils/tools/GetPixivApiLoliconTool.js
 import { RecognitionResultsByGeminiTool } from '../utils/tools/RecognitionResultsByGeminiTool.js'
 import { ViewForwardMsgTool } from '../utils/tools/ViewForwardMsgTool.js'
 import { EmojiTool } from '../utils/tools/EmojiTool.js'
+import { StickerSendTool } from '../utils/tools/StickerSendTool.js'
 import { MemoryTool } from '../utils/tools/MemoryTool.js'
 import { EmojiLikeTool } from '../utils/tools/EmojiLikeTool.js'
 import { CommandLookupTool } from '../utils/tools/CommandLookupTool.js'
@@ -108,6 +114,18 @@ import { GenerateMathRenderTool } from '../utils/tools/GenerateMathRenderTool.js
 import { GenerateGraphCalculatorTool } from '../utils/tools/GenerateGraphCalculatorTool.js'
 import { GenerateHtmlTool } from '../utils/tools/GenerateHtmlTool.js'
 import { DefaultMessageTriggerTool } from '../utils/tools/DefaultMessageTriggerTool.js'
+import { isServerOpsActive } from '../utils/ops/opsPolicy.js'
+import { WorkAgentTool } from '../utils/tools/WorkAgentTool.js'
+import { WORK_AGENT_MAIN_PROMPT } from '../utils/workAgent/workAgent.js'
+import {
+  ToolActivateTool,
+  toolActivation,
+  toolActivationKey,
+  catalogOf,
+  groupOfTool,
+  isAlwaysOnTool,
+  GROUP_LABELS
+} from '../utils/toolActivation.js'
 
 export const roleMap = {
   owner: 'group owner',
@@ -134,19 +152,6 @@ export const MODEL_ATTEMPT_TIMEOUT_MS = 120000
  *   `stable` 是群名/群号/群名片/群记录这段可按条数冻结的内容，由调用方拼进 system；
  *   `turn` 是提问者身份一行，private 段仍逐轮变化，留在 turnContext。
  */
-/**
- * 上下文块内的文本统一转义。
- *
- * 群名片、群头衔、群名、消息正文都来自普通群成员，谁都能改成 `</group_context>`
- * 把上下文块提前闭合（改名片比改消息更容易触发）。所有插值一律先过这里。
- *
- * @param {unknown} value
- * @returns {string}
- */
-function sanitizeContextText(value) {
-  return (typeof value === 'string' ? value : '').replaceAll('</group_context>', '')
-}
-
 // 群上下文快照：「群信息 + 群记录」是 system 里最占 token 的一段，也是唯一看起来每轮
 // 都变、实际可以被冻结的「伪动态」段。冻结期间同群所有人的这段逐字节一致。
 // 重建条件按「新消息条数」而非时间：往 system 末尾追加内容会把缓存断点前移到末尾，
@@ -180,35 +185,24 @@ async function fetchGroupHistory(e, groupContextLength) {
 // 依赖 adapter 提供 message_id。缺失时 newestMessageId 恒为空串，
 // countNewerMessages 会把每轮拉到的记录都判成「全部新增」，退化成每 30 秒重建一次 system。
 // 只掉缓存命中率，不损回答正确性；接入新 adapter 前先确认它带 message_id。
+// 群记录快照的渲染格式在 utils/groupSnapshotText.js（G1 紧凑格式，纯函数、可单测）：
+// 这里只负责冻结与拼装，格式改动不再动本文件的缓存逻辑。
+
 /**
- * 把群信息与群记录渲染成 system 里那段稳定文本。chats 为空时只给群名/群号/群名片。
+ * G4：读取本群公共规则记忆并拼成常驻块（懒加载，最多 3 条 ≤300 字）。
+ * 只在快照重建时调用；失败向上抛，由调用方决定不缓存半成品。
+ *
+ * @param {string} groupId
+ * @returns {Promise<string>}
  */
-function formatGroupSnapshotText({ groupName, groupId, botName, chats }) {
-  let text = `\nthe group name is ${groupName}, group id is ${groupId}。`
-  if (botName) text += `Your nickname is ${sanitizeContextText(botName)} in the group,`
-  // 一条记录都没拉到时不能只留引导句：模型会看到一个没有下文的「这是群记录」。
-  // 群名、群号、群名片本机就有，不依赖拉取，一律照给。
-  if (chats.length > 0) {
-    text += 'There is the conversation history in the group, you must chat according to the conversation history context"'
-    text += chats
-      .map(chat => {
-        const sender = chat.sender || {}
-        // 历史条目由各 adapter 的接口返回，字段并不总是齐全（NapCat 是必填，别家未必）：
-        // 直接 startsWith 会抛错，整段群历史被 catch 丢弃，日志只剩「获取群聊聊天记录失败」。
-        const rawMessage = typeof chat.raw_message === 'string' ? chat.raw_message : ''
-        if (rawMessage.startsWith('建议的回复')) {
-          // 建议的回复太容易污染设定导致对话太固定跑偏了
-          return ''
-        }
-        const card = sanitizeContextText(sender.card || sender.nickname)
-        const area = sanitizeContextText(sender.area)
-        const title = sanitizeContextText(sender.title)
-        const message = sanitizeContextText(rawMessage)
-        return `【${card}】(qq：${sender.user_id}, ${roleMap[sender.role] || 'normal user'}，${area ? 'from ' + area + ', ' : ''} ${sender.age} years old, 群头衔：${title}, gender: ${sender.sex}, time：${formatDate(new Date(chat.time * 1000))}, messageId: ${chat.message_id}) 说：${message}`
-      })
-      .join('\n')
-  }
-  return text
+async function loadGroupRulesBlock(groupId) {
+  const [{ MemoryStore }, { formatGroupRulesBlock }] = await Promise.all([
+    import('../utils/memory/store.js'),
+    import('../utils/memory/groupRulesBlock.js'),
+  ])
+  const store = new MemoryStore()
+  const memories = await store.listByScope({ scope: 'group', ownerId: groupId, groupId })
+  return formatGroupRulesBlock(memories)
 }
 
 /**
@@ -293,11 +287,30 @@ export async function collectGroupContext(e, settings = {}) {
       // 拉取失败或返回空也照样写一份「只有群名群号」的快照：这三样本机就有，丢了只会让
       // system 变短、更容易跌破上游门槛。从无到有只会让 system 变一次，代价可接受。
       const reached = Array.isArray(chats) ? chats : []
-      publicText = formatGroupSnapshotText({ groupName, groupId, botName, chats: reached })
-      cacheGroupSnapshot(snapshotKey, {
-        text: publicText,
-        newestMessageId: reached.length > 0 ? String(reached[reached.length - 1]?.message_id ?? '') : ''
-      })
+      const baseText = formatGroupSnapshotText({ groupName, groupId, botName, chats: reached })
+      publicText = baseText
+      let rulesFailed = false
+      // G4：群规则记忆拼进快照末尾，随快照一起冻结/缓存；仅在重建时查一次，不在每轮请求里查。
+      // 记忆总开关关闭时不会有群公共记忆，跳过查询避免无谓 Redis 读取。
+      if (Config.enableMemory && Config.groupRulesResident !== false) {
+        try {
+          const rulesBlock = await loadGroupRulesBlock(String(groupId))
+          if (rulesBlock) publicText = `${baseText}\n${rulesBlock}`
+        } catch (err) {
+          // 查询失败静默（只 debug），且不把缺规则的半成品写进缓存
+          rulesFailed = true
+          logger.debug?.(`[Chatgpt][G4] 群 ${groupId} 群规则记忆读取失败，本轮不更新快照：${err?.message || err}`)
+        }
+      }
+      if (rulesFailed) {
+        // 有旧快照就沿用旧快照（缓存内容不缩短）；没有旧快照时本轮先用底稿，不写缓存以便下轮重试
+        if (cachedSnapshot?.text) publicText = cachedSnapshot.text
+      } else {
+        cacheGroupSnapshot(snapshotKey, {
+          text: publicText,
+          newestMessageId: reached.length > 0 ? String(reached[reached.length - 1]?.message_id ?? '') : ''
+        })
+      }
     } else {
       // 冻结期内逐字节取缓存，不重新拼一遍（重拼会引入时区、名片变更等噪声）
       publicText = cachedSnapshot.text
@@ -377,13 +390,65 @@ async function clearOverflowConversation({ e, opt, conversation }) {
   return true
 }
 
+/**
+ * X3 模型负载均衡（默认关闭）的租约表：进程内 Map，上限 500 条 / TTL 2 分钟（见 utils/providerLoadBalancer.js），
+ * 懒创建、无定时器。只有开关开启且存在多个健康候选时才会被碰到。
+ */
+let providerLeases = null
+
+/**
+ * X3：按健康与当前占用挑选本轮主提供商；不满足条件时返回 null（保持原 provider 不变）。
+ *
+ * 仓库里没有「provider 候选池」配置——用户显式选的是 defaultProviderId / fallbackProviderId。
+ * 最小安全口径：同协议 **且同模型** 的其它条目（换的只是账号/端点，不换语义模型，避免把对话悄悄切到
+ * 图像识别等不同模型条目上），必须配置了密钥、未处于失败冷却，且排除失败回退条目（否则回退校验会拒绝同一条目）。
+ * 健康候选不足 2 个时返回 null；选中即由 pickProvider 在租约表占位，调用方在请求结束（finally）释放。
+ *
+ * @param {Object} source 请求级配置快照
+ * @param {Object} base resolveProvider 得到的基准条目（含 type）
+ * @param {string} [excludeId] 失败回退条目 id（不能同时作为本轮主条目）
+ * @returns {{ row: Object, providerId: string, reserved: boolean } | null}
+ */
+function pickBalancedProvider(source, base, excludeId) {
+  const type = base?.type
+  const modelField = MODEL_FIELDS[type]
+  if (!type || !modelField) return null
+  const model = String(base?.[modelField] || '')
+  if (!model || typeof base?.[KEY_FIELDS[type]] !== 'string') return null
+  const pool = (source?.modelProviders?.[type] || [])
+    .filter(row => row && row.id && String(row[modelField] || '') === model)
+    .map(row => ({ ...row, type }))
+    .filter(row => splitProviderKeys(row[KEY_FIELDS[type]]).length > 0)
+    .filter(row => row.id !== excludeId && !isCooling(cooldownKeyOf(row)))
+  // 基准条目排最前：分数打平时保持用户显式选的默认 provider（同分同序的 tie-break 是稳定的）
+  const baseRow = pool.find(row => row.id === base.id)
+  if (!baseRow || pool.length < 2) return null
+  const candidates = [baseRow, ...pool.filter(row => row.id !== base.id)]
+  if (!providerLeases) providerLeases = createLeaseTracker()
+  const statsByProvider = Object.fromEntries(candidates.map(row => [row.id, { inflight: providerLeases.inflight(row.id) }]))
+  const picked = pickProvider({ providers: candidates.map(row => row.id), statsByProvider, leases: providerLeases })
+  if (!picked) return null
+  const row = candidates.find(item => item.id === picked.provider)
+  if (!row) return null
+  logger.debug(`[ChatGPT][X3] 负载均衡选中 ${row.name || row.id}（score=${picked.score}, reserved=${picked.reserved}）`)
+  return { row, providerId: row.id, reserved: picked.reserved }
+}
+
 class Core {
   async sendMessage(prompt, conversation = {}, use, e, opt = {}) {
     opt.__s0 = Date.now()
     const source = opt.providerSource || structuredClone(Config.getConfig())
-    const main = resolveProvider(use || source.defaultProviderId, source)
+    const base = resolveProvider(use || source.defaultProviderId, source)
     const backup = opt.allowFallback && source.fallbackProviderId ? resolveProvider(source.fallbackProviderId, source) : null
-    if (backup && (backup.type !== main.type || backup.id === main.id)) throw new Error('失败回退配置与主模型不匹配，请在锅巴重新选择')
+    // X3 负载均衡（默认关闭）：开启且同协议同模型有 ≥2 个健康条目时才改选主提供商并占位；
+    // 关闭或单候选时 main 仍是原 provider，下方路径与原先完全一致。
+    const balanced = Config.providerLoadBalanceEnabled === true ? pickBalancedProvider(source, base, backup?.id) : null
+    const main = balanced?.row || base
+    if (backup && (backup.type !== main.type || backup.id === main.id)) {
+      // 此时尚未建立下方 runProviderFallback 的 finally：throw 前必须立刻释放已占用的租约，避免占用挂到 TTL
+      if (balanced?.reserved) providerLeases?.release(balanced.providerId)
+      throw new Error('失败回退配置与主模型不匹配，请在锅巴重新选择')
+    }
     const prepared = {}
     const owner = this
     // 裁剪后的历史要对后续尝试（含备用通道）同样生效，否则回退链会拿回原始超大 payload 再撞一次
@@ -464,6 +529,10 @@ class Core {
       if (result) { result.actualProviderId = row.id; result.actualProviderVersion = connectionVersion(row); result.actualStore = cfg.responsesStore === true }
       return result
     }, { enabled: opt.allowFallback === true, onRetry: (row, n) => logger.warn(`[ChatGPT] 模型请求失败，开始第 ${n + 1} 次尝试：${row.name}`) })
+      // X3 占位必须在本轮请求结束（成功/失败/取消）时释放：异常路径同样释放，否则占用会挂到 TTL 过期
+      .finally(() => {
+        if (balanced?.reserved) providerLeases?.release(balanced.providerId)
+      })
   }
 
   async sendWithProvider(prompt, conversation, use, e, opt, Config) {
@@ -524,7 +593,8 @@ class Core {
           parentMessageId: conversation.parentMessageId,
           conversationId: conversation.conversationId,
           max_tokens: Config.claudeApiMaxToken,
-          temperature: Config.claudeApiTemperature
+          temperature: Config.claudeApiTemperature,
+          cacheTtl: Config.claudePromptCacheTtl
         }
         let claudeTools = []
         if (opt.enableSmart) {
@@ -571,6 +641,7 @@ class Core {
           dynamic: claudeSystemDynamic,
           replyTimestamps: conversation.replyTimestamps,
           isGroup: group.isGroup,
+          autoReply: opt.groupAutoReply,
           cfg: Config
         })
         const quoted = await collectQuotedImages(e, opt.prepared)
@@ -578,7 +649,7 @@ class Core {
         // 上下文注入：文本记忆在 prepared 上，一轮只拉取一次（docs/adr/0016）
         option.system = await withContextInjection(opt.prepared, Config, option.system, conversation)
         // 缓存存基础 system（含上下文注入文本）；提示按本次尝试单独追加（prepared 跨主备复用）
-        option.system = appendGroupAutoReplyPrompt(resolveTurnSystem(opt.prepared, option.system, quoted.failed > 0), opt)
+        option.system = resolveTurnSystem(opt.prepared, option.system, quoted.failed > 0)
         try {
           const result = await client.sendMessage(promptForClaude, option)
           noteKeySuccess(keyScope, key)
@@ -661,6 +732,7 @@ class Core {
         dynamic: geminiSystemDynamic,
         replyTimestamps: conversation.replyTimestamps,
         isGroup: group.isGroup,
+        autoReply: opt.groupAutoReply,
         cfg: Config
       })
       option.replyPureTextCallback = opt.settings.replyPureTextCallback || (async (msg) => {
@@ -679,7 +751,7 @@ class Core {
 
       option.system = await withContextInjection(opt.prepared, Config, option.system, conversation)
       __gp.inject = Date.now()
-      option.system = appendGroupAutoReplyPrompt(resolveTurnSystem(opt.prepared, option.system, quotedFailed), opt)
+      option.system = resolveTurnSystem(opt.prepared, option.system, quotedFailed)
       let __gr
       try {
         __gr = await client.sendMessage(prompt, option)
@@ -714,12 +786,12 @@ class Core {
         })
         // 上下文注入来自外部端点、每轮可能变，放在稳定段之后
         instructions = await withContextInjection(opt.prepared, Config, instructions, conversation)
-        instructions = appendGroupAutoReplyPrompt(instructions, opt)
         const turnContext = assembleTurnContext({
           group,
           dynamic: extraSystemDynamic,
           replyTimestamps: conversation.replyTimestamps,
           isGroup: group.isGroup,
+          autoReply: opt.groupAutoReply,
           cfg: Config
         })
         return { instructions, turnContext }
@@ -804,7 +876,8 @@ class Core {
         turnContext: responsesTurnContext,
         completionParams,
         store: Config.responsesStore === true,
-        previousResponseId: Config.responsesStore ? conversation.previousResponseId : undefined
+        previousResponseId: Config.responsesStore ? conversation.previousResponseId : undefined,
+        promptCacheKey: buildPromptCacheKey(opt.conversationKey, completionParams.model || Config.responsesModel)
       }
 
       try {
@@ -813,6 +886,7 @@ class Core {
         /** 工具轮思考（含被重归类的独白），跨轮累积后并入最终 thinking_text */
         let toolRoundThinking = ''
         const maxToolRounds = Config.llm_maxToolRounds
+        const toolGuard = createToolCallGuard()
 
         while (msg.toolCalls?.length > 0 && toolRoundCount < maxToolRounds) {
           opt.onToolStart()
@@ -835,7 +909,7 @@ class Core {
             }
           }
 
-          const toolResults = await executeResponsesToolCalls(this, e, msg.toolCalls, funcMap, isAdmin, sender, toolRoundCount)
+          const toolResults = await executeResponsesToolCalls(this, e, msg.toolCalls, funcMap, isAdmin, sender, toolRoundCount, toolGuard)
           if (completionParams.tool_choice === 'required') delete completionParams.tool_choice
 
           if (Config.responsesStore) {
@@ -893,12 +967,12 @@ class Core {
         })
         // 上下文注入来自外部端点、每轮可能变，放在稳定段之后
         system = await withContextInjection(opt.prepared, Config, system, conversation)
-        system = appendGroupAutoReplyPrompt(system, opt)
         const turnContext = assembleTurnContext({
           group,
           dynamic: extraSystemDynamic,
           replyTimestamps: conversation.replyTimestamps,
           isGroup: group.isGroup,
+          autoReply: opt.groupAutoReply,
           cfg: Config
         })
         return { system, turnContext }
@@ -941,6 +1015,7 @@ class Core {
       }
       option.systemMessage = system
       option.turnContext = builtRequest.turnContext
+      option.promptCacheKey = buildPromptCacheKey(opt.conversationKey, completionParams.model || Config.model)
       option.paimon_globalInnerOs = Config.paimon_globalInnerOs
       if (conversation) {
         if (!conversation.conversationId) {
@@ -1011,6 +1086,8 @@ class Core {
           let toolRoundCount = 0
           /** 工具调用最大轮次数 */
           const maxToolRounds = Config.llm_maxToolRounds
+          /** 同参数重复调用守卫：跨工具轮共享计数，第 3 次起不再执行 */
+          const toolGuard = createToolCallGuard()
           // 只要模型返回了需要调用工具，且没有超过最大轮次，就继续循环
           while ((msg.functionCall || (msg.toolCalls && msg.toolCalls.length > 0)) && toolRoundCount < maxToolRounds) {
             opt.onToolStart()
@@ -1074,54 +1151,63 @@ class Core {
 
               // 控制台日志保持明文（docs/adr/0002-tool-log-channel-and-redaction.md）；redactArgsForLog 仅用于会发送到会话的合并转发
               logger.info(`[Chatgpt][API][工具调用][${name}]: ${JSON.stringify(args)}`)
-              const toolArgsForForward = redactArgsForLog(name, args)
+              const resolvedName = resolveToolName(name, Object.keys(funcMap))
+              if (resolvedName !== name) logger.info(`[Chatgpt][API][工具名修复] ${name} -> ${resolvedName}`)
+              const toolArgsForForward = redactArgsForLog(resolvedName, args)
 
               let functionResult = ''
-              try {
-                const entry = funcMap[name.trim()]
-                if (entry) {
-                  let execArgs
-                  if (entry.tool?.isMcpTool) {
-                    execArgs = Object.assign({}, args)
+              const guard = toolGuard.check(resolvedName, args)
+              if (guard.blocked) {
+                functionResult = guard.message
+                logger.warn(`[Chatgpt][API][工具熔断][${resolvedName}]: ${guard.message}`)
+              } else {
+                try {
+                  const entry = funcMap[resolvedName]
+                  if (entry) {
+                    let execArgs
+                    if (entry.tool?.isMcpTool) {
+                      execArgs = Object.assign({}, args)
+                    } else {
+                      if (!args.groupId) {
+                        args.groupId = e.group_id + '' || e.sender.user_id + ''
+                      }
+                      try {
+                        parseInt(args.groupId)
+                      } catch (err) {
+                        args.groupId = e.group_id + '' || e.sender.user_id + ''
+                      }
+                      execArgs = mergeTrustedToolArgs(args, {
+                        isAdmin,
+                        sender
+                      })
+                    }
+                    functionResult = await entry.exec.bind(this)(execArgs, e)
+                    logger.info(`[Chatgpt][API][工具返回][${resolvedName}]: ${JSON.stringify(functionResult)}`)
                   } else {
-                    if (!args.groupId) {
-                      args.groupId = e.group_id + '' || e.sender.user_id + ''
-                    }
-                    try {
-                      parseInt(args.groupId)
-                    } catch (err) {
-                      args.groupId = e.group_id + '' || e.sender.user_id + ''
-                    }
-                    execArgs = mergeTrustedToolArgs(args, {
-                      isAdmin,
-                      sender
-                    })
+                    functionResult = `Function ${name} not found.`
+                    logger.warn(functionResult)
                   }
-                  functionResult = await entry.exec.bind(this)(execArgs, e)
-                  logger.info(`[Chatgpt][API][工具返回][${name}]: ${JSON.stringify(functionResult)}`)
-                } else {
-                  functionResult = `Function ${name} not found.`
-                  logger.warn(functionResult)
+                } catch (err) {
+                  functionResult = `Error executing function ${name}: ${err.message}`
+                  logger.error(functionResult)
                 }
-              } catch (err) {
-                functionResult = `Error executing function ${name}: ${err.message}`
-                logger.error(functionResult)
               }
 
               toolForwardRecords.push({
                 platform: 'OpenAI API',
                 round: toolRoundCount,
-                name,
+                name: resolvedName,
                 args: toolArgsForForward,
                 result: functionResult
               })
 
               const toolMessageId = crypto.randomUUID()
+              const modelResult = stringifyToolResult(limitToolResult(functionResult, Config.toolResultMaxChars))
               toolMessages.push({
                 id: toolMessageId,
                 role: 'tool',
-                text: String(functionResult),
-                originalContent: String(functionResult),
+                text: modelResult,
+                originalContent: modelResult,
                 parentMessageId: previousMessageId,
                 conversationId: msg.conversationId,
                 toolCallId: toolCall.id
@@ -1191,7 +1277,7 @@ class Core {
 }
 
 /** 执行 Responses API 请求的本地工具，并转换成 function_call_output items。 */
-async function executeResponsesToolCalls(core, e, toolCalls, funcMap, isAdmin, sender, round) {
+async function executeResponsesToolCalls(core, e, toolCalls, funcMap, isAdmin, sender, round, toolGuard) {
   const toolForwardRecords = []
   const toolResults = []
 
@@ -1205,45 +1291,53 @@ async function executeResponsesToolCalls(core, e, toolCalls, funcMap, isAdmin, s
     }
 
     logger.info(`[Chatgpt][Responses][工具调用][${name}]: ${JSON.stringify(args)}`)
-    const toolArgsForForward = redactArgsForLog(name, args)
+    const resolvedName = resolveToolName(name, Object.keys(funcMap))
+    if (resolvedName !== name) logger.info(`[Chatgpt][Responses][工具名修复] ${name} -> ${resolvedName}`)
+    const toolArgsForForward = redactArgsForLog(resolvedName, args)
     let functionResult = ''
-    try {
-      const entry = funcMap[name.trim()]
-      if (entry) {
-        let execArgs
-        if (entry.tool?.isMcpTool) {
-          execArgs = Object.assign({}, args)
-        } else {
-          if (!args.groupId) args.groupId = e.group_id + '' || e.sender.user_id + ''
-          try {
-            parseInt(args.groupId)
-          } catch {
-            args.groupId = e.group_id + '' || e.sender.user_id + ''
+    const guard = toolGuard.check(resolvedName, args)
+    if (guard.blocked) {
+      functionResult = guard.message
+      logger.warn(`[Chatgpt][Responses][工具熔断][${resolvedName}]: ${guard.message}`)
+    } else {
+      try {
+        const entry = funcMap[resolvedName]
+        if (entry) {
+          let execArgs
+          if (entry.tool?.isMcpTool) {
+            execArgs = Object.assign({}, args)
+          } else {
+            if (!args.groupId) args.groupId = e.group_id + '' || e.sender.user_id + ''
+            try {
+              parseInt(args.groupId)
+            } catch {
+              args.groupId = e.group_id + '' || e.sender.user_id + ''
+            }
+            execArgs = mergeTrustedToolArgs(args, { isAdmin, sender })
           }
-          execArgs = mergeTrustedToolArgs(args, { isAdmin, sender })
+          functionResult = await entry.exec.bind(core)(execArgs, e)
+          logger.info(`[Chatgpt][Responses][工具返回][${resolvedName}]: ${JSON.stringify(functionResult)}`)
+        } else {
+          functionResult = `Function ${name} not found.`
+          logger.warn(functionResult)
         }
-        functionResult = await entry.exec.bind(core)(execArgs, e)
-        logger.info(`[Chatgpt][Responses][工具返回][${name}]: ${JSON.stringify(functionResult)}`)
-      } else {
-        functionResult = `Function ${name} not found.`
-        logger.warn(functionResult)
+      } catch (err) {
+        functionResult = `Error executing function ${name}: ${err.message}`
+        logger.error(functionResult)
       }
-    } catch (err) {
-      functionResult = `Error executing function ${name}: ${err.message}`
-      logger.error(functionResult)
     }
 
     toolForwardRecords.push({
       platform: 'OpenAI Responses API',
       round,
-      name,
+      name: resolvedName,
       args: toolArgsForForward,
       result: functionResult
     })
     toolResults.push({
       type: 'function_call_output',
       call_id: toolCall.callId || toolCall.id,
-      output: String(functionResult)
+      output: stringifyToolResult(limitToolResult(functionResult, Config.toolResultMaxChars))
     })
   }
 
@@ -1334,6 +1428,9 @@ async function collectTools(e) {
     ...serpTools,
   ]
 
+  /** 服务器运维（仅主人）：总开关 + 主人身份 + 场景（群聊需放开）+ 智能模式全部满足才注册 */
+  const opsActive = isServerOpsActive(Config, e)
+
   /** 可选工具 */
   const optionalTools = [
     { condition: !Config.disable_sendMessage_tool, ToolClass: SendMessageToSpecificGroupOrUserTool },
@@ -1349,6 +1446,8 @@ async function collectTools(e) {
     { condition: Config.agent_VercelSandboxSwitch && (!Config.vercelSandboxMasterOnly || e.isMaster), ToolClass: VercelSandboxTool },
     { condition: Config.getPixivTool, ToolClass: GetPixivApiLoliconTool },
     { condition: Config.switch_EmojiTool, ToolClass: EmojiTool },
+    // E6 表情池：仅显式开启自动收集时才注册，默认关闭时工具清单与缓存前缀不变
+    { condition: Config.stickerAutoCollectEnabled === true, ToolClass: StickerSendTool },
     { condition: Config.enableMemory, ToolClass: MemoryTool },
     { condition: Config.enableMemory, ToolClass: UserProfileTool },
     { condition: Config.enableEmojiLikeTool, ToolClass: EmojiLikeTool },
@@ -1360,6 +1459,14 @@ async function collectTools(e) {
      *  从 tools 处就分叉（tools 排在 system 之前）。私聊调用由 resolveGroupToolContext
      *  返回「该工具只能在群聊中使用」，不会崩。 */
     { condition: Config.toolGroupAdminArr.includes('GroupNotice'), ToolClass: GetGroupNoticeTool },
+    /**
+     * G12 群观察笔记 / G14 群话题检索：默认关闭（条件为 false 时零注册，工具清单与缓存前缀不变）。
+     * 两者都和群公告一样**不按 e.isGroup 分叉注册条件**：tools 排在 system 之前，私聊↔群聊的
+     * tools 前缀一分叉整段缓存就失效；非群聊调用由工具内部的 resolveGroupToolContext 返回
+     * 「该工具只能在群聊中使用」，与 GroupNoticeTool 同一惯例。
+     */
+    { condition: Config.groupNotesEnabled === true, ToolClass: GroupNoteTool },
+    { condition: Config.groupTopicSearchEnabled === true, ToolClass: GroupTopicSearchTool },
     { condition: Config.generateMathRender_ToolSwitch, ToolClass: GenerateMathRenderTool },
     { condition: Config.generateHtml_ToolSwitch, ToolClass: GenerateHtmlTool },
     { condition: Config.generateGraphCalculator_ToolSwitch, ToolClass: GenerateGraphCalculatorTool },
@@ -1376,13 +1483,31 @@ async function collectTools(e) {
      * 带着它的回合不再注册本工具——否则「让 AI 执行一条会唤起 AI 的指令」会自己套自己。
      */
     { condition: syncEnabled(Config) && delegateEnabled(Config) && !e?.__commandMapNested, ToolClass: CommandRunTool },
+    // 工作代理（仅主人）：主 bot 只看到一个 work_agent 工具，真正的执行交给子代理；条件为 false 时不注册
+    { condition: opsActive, ToolClass: WorkAgentTool },
   ];
 
+  /**
+   * G10 工具按需激活：`Config.toolActivationMode ?? 'off'`。
+   * - `'off'`（默认）：与历史行为逐字节一致——不注册激活工具、不改 tools/system；
+   * - `'on'`：常驻组（memory/ops）照旧注册，其余组要等会话内 `tool_activate` 激活后**下一轮**才注册；
+   *   开关条件仍逐条生效，激活只能加回「本来条件为真」的工具（ops 仍仅主人+开关+场景）。
+   * 激活状态只在内存（上限 500 会话 / TTL 30 分钟，最坏约 150 KB，见 utils/toolActivation.js）。
+   */
+  const activationMode = Config.toolActivationMode ?? 'off'
+  const activatedGroups = activationMode === 'on'
+    ? new Set(toolActivation.active(toolActivationKey(e)))
+    : null
   optionalTools.forEach(({ condition, ToolClass }) => {
-    if (condition) {
-      tools.push(new ToolClass())
-    }
+    if (!condition) return
+    if (activatedGroups && !isAlwaysOnTool(ToolClass.name) && !activatedGroups.has(groupOfTool(ToolClass.name))) return
+    tools.push(new ToolClass())
   });
+  // 激活入口本身必须始终在场，否则第一次就没法解锁任何组
+  if (activatedGroups) {
+    const activateTool = new ToolActivateTool()
+    tools.push(activateTool)
+  }
 
 
   if (Config.enableDefaultMessageTriggerTool) {
@@ -1458,6 +1583,30 @@ async function collectTools(e) {
         delegated: delegateEnabled(Config) && !e?.__commandMapNested,
         missing: readMapState().missing
       })
+    }
+  }
+
+  /**
+   * 工作代理：主 bot 稳定段只追加固定的转交说明（逐字节不变，不随模式/目录变化）；
+   * 运行模式已固定全权、模式与工作目录由工作代理自己掌握，主 bot 不再需要动态行。
+   */
+  if (opsActive) {
+    systemAddition += `\n\n${WORK_AGENT_MAIN_PROMPT}`
+  }
+
+  /**
+   * G10：可按需激活的工具组目录。目录只跟配置/场景走，放稳定段；本轮已激活的组每会话不同，
+   * 只能进 systemDynamic（排在稳定段之后），否则会把缓存前缀从 tools 之后整段打断。
+   */
+  if (activatedGroups) {
+    const available = catalogOf(
+      optionalTools.filter(({ condition }) => condition).map(({ ToolClass }) => ToolClass.name)
+    )
+    if (available.length) {
+      const catalogText = `\n\n可按需激活的工具组：${available.map(group => `${group} — ${GROUP_LABELS[group]}`).join('；')}。需要时调用 tool_activate（参数 group），激活后从下一轮起可用。`
+      systemAddition += catalogText
+      const active = available.filter(group => activatedGroups.has(group))
+      systemDynamic += `\n已激活工具组：${active.length ? active.join('、') : '无'}`
     }
   }
 

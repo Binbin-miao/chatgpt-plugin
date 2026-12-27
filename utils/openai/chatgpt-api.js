@@ -9,6 +9,8 @@ import { fetchSSE } from './fetch-sse.js';
 import { syncInnerOs } from '../innerOs.js';
 import { fetchWithConnectionRetry } from '../network-retry.js';
 import { pickCacheUsage } from './cacheUsage.js';
+import { computeCachePrefixHash, isCachePrefixStatsEnabled, recordCachePrefixSample } from '../cachePrefixStats.js';
+import { buildPromptCacheKey, supportsPromptCacheKey } from './cacheKey.js';
 import { estimatePromptTokens, estimateMessageTokens } from '../tokenBudget.js';
 const CHATGPT_MODEL = 'gpt-4o-mini';
 /** 已经打过「上游没给缓存字段」日志的 provider。客户端是每条消息新建的，标志不能挂在实例上 */
@@ -305,6 +307,8 @@ export class ChatGPTAPI {
             toolCalls: undefined,
             conversation: []
         };
+        // 缓存前缀观测（开关关闭时为 null，不做任何哈希计算）
+        let cachePrefix = null;
         const responseP = new Promise(async (resolve, reject) => {
             const url = `${this._apiBaseUrl}/chat/completions`;
             const headers = {
@@ -327,6 +331,14 @@ export class ChatGPTAPI {
                 body.stream_options = { include_usage: true };
             }
             const modelStr = body.model || CHATGPT_MODEL;
+            // 会话亲和键：官方/OpenRouter 按它把同一会话路由到同一缓存分片。
+            // 只对明确支持的 host 发送，避免 DeepSeek / new-api / 自建网关因未知字段 400。
+            if (supportsPromptCacheKey(this._apiBaseUrl) && body.prompt_cache_key === undefined) {
+                const cacheKey = opts.promptCacheKey || buildPromptCacheKey(conversationId, modelStr);
+                if (cacheKey) {
+                    body.prompt_cache_key = cacheKey;
+                }
+            }
             if (modelStr.startsWith('o1') || modelStr.startsWith('o3')) {
                 body.max_completion_tokens = maxTokens;
             }
@@ -339,6 +351,19 @@ export class ChatGPTAPI {
                     function: func
                 }));
                 delete body.functions;
+            }
+            if (isCachePrefixStatsEnabled()) {
+                // 稳定前缀只取请求体里跨轮不变的字段：model + 最前面的 system 消息 + tools；
+                // 本轮消息、turnContext、时间戳都不参与，避免哈希每轮漂移。
+                const firstSystem = messages.find(item => item?.role === 'system');
+                cachePrefix = {
+                    ...computeCachePrefixHash({
+                        model: modelStr,
+                        system: firstSystem?.content,
+                        tools: body.tools
+                    }),
+                    model: modelStr
+                };
             }
             if (this._debug) {
                 logger.info("body: " + JSON.stringify(body, null, 2));
@@ -608,6 +633,18 @@ export class ChatGPTAPI {
                 ? ''
                 : ` | 缓存命中(${cacheReadTokens}, ${cacheHitRate.toFixed(1)}%)`;
             logger.info(`[Chatgpt][API]${this._providerName ? `[${this._providerName}]` : ''} 输入Token(${apiPromptTokens})${maxTokens ? ` | 回复上限(${maxTokens})` : ''} | 回答Token(${answerTokens})${reasoningInfo} | 累计Token(${totalTokenCount})${cacheWriteInfo}${cacheReadInfo}`);
+            if (cachePrefix) {
+                recordCachePrefixSample({
+                    prefixHash: cachePrefix.prefixHash,
+                    prefixKnown: cachePrefix.prefixKnown,
+                    model: cachePrefix.model,
+                    read: cacheReadTokens,
+                    write: cacheWriteTokens,
+                    input: cacheableInputTokens,
+                    output: outTokens,
+                    sessionKey: opts.promptCacheKey || conversationId || message.conversationId
+                });
+            }
             const cleanedCurrentMessages = currentMessages.map(m => ({
                 ...m,
                 originalContent: this._stripImages(m.originalContent)

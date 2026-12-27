@@ -5,6 +5,8 @@
  */
 import { fetchWithConnectionRetry } from '../network-retry.js'
 import { pickCacheUsage } from './cacheUsage.js'
+import { supportsPromptCacheKey } from './cacheKey.js'
+import { computeCachePrefixHash, isCachePrefixStatsEnabled, recordCachePrefixSample } from '../cachePrefixStats.js'
 
 /** 已经打过「上游没给缓存字段」日志的 provider。客户端是每条消息新建的，标志不能挂在实例上 */
 const usageShapeLogged = new Set()
@@ -153,7 +155,8 @@ export class ResponsesAPI {
       completionParams = {},
       store = false,
       previousResponseId,
-      timeoutMs
+      timeoutMs,
+      promptCacheKey
     } = opts
     const {
       reasoning_effort: reasoningEffort,
@@ -180,6 +183,7 @@ export class ResponsesAPI {
     if (maxOutputTokens) body.max_output_tokens = maxOutputTokens
     if (reasoningEffort) body.reasoning = { effort: reasoningEffort }
     if (store && previousResponseId) body.previous_response_id = previousResponseId
+    if (promptCacheKey && supportsPromptCacheKey(this._apiBaseUrl)) body.prompt_cache_key = promptCacheKey
 
     const url = `${this._apiBaseUrl}/responses`
     if (this._debug) logger.info('[Chatgpt][Responses] request:', JSON.stringify(body, null, 2))
@@ -252,6 +256,25 @@ export class ResponsesAPI {
         logger.info(`[Chatgpt][Responses]${this._providerName ? `[${this._providerName}]` : ''} 输入Token(${inputTokens})${maxOutputTokens ? ` | 回复上限(${maxOutputTokens})` : ''} | 回答Token(${answerTokens})${reasoningInfo} | 累计Token(${totalTokenCount})${cacheWriteInfo}${cacheReadInfo}`)
         if (this._maxModelTokens && maxOutputTokens && inputTokens + maxOutputTokens > this._maxModelTokens) {
           logger.warn(`[Chatgpt][Responses] 当前 token 配置边界过紧：输入Token(${inputTokens}) + 回复上限(${maxOutputTokens}) > 总上下文(${this._maxModelTokens})。请检查锅巴中的 Responses Token 配置。`)
+        }
+        if (isCachePrefixStatsEnabled()) {
+          // 稳定前缀只取 instructions + tools；input 里含本轮群聊环境/消息，不进哈希
+          const modelName = body.model || completionParams.model || ''
+          const { prefixHash, prefixKnown } = computeCachePrefixHash({
+            model: modelName,
+            system: body.instructions,
+            tools: body.tools
+          })
+          recordCachePrefixSample({
+            prefixHash,
+            prefixKnown,
+            model: modelName,
+            read: cacheReadTokens,
+            write: cacheWriteTokens,
+            input: cacheableInputTokens,
+            output: outputTokens ?? 0,
+            sessionKey: promptCacheKey
+          })
         }
       }
 

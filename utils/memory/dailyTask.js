@@ -34,6 +34,13 @@ const CRASH_TIMEOUT_MS = 10 * 60 * 1000
 const MAX_SWEEP_GROUPS = 50
 const DAY_MS = 86400000
 
+/** now 接受毫秒或秒级时间戳，统一为秒（dailyTask 其余逻辑均为秒） */
+function normalizeNowSec(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return Math.floor(Date.now() / 1000)
+  return n > 1e11 ? Math.floor(n / 1000) : Math.floor(n)
+}
+
 /* ================= 北京时间工具 ================= */
 
 /** 北京时间偏移（中国无夏令时） */
@@ -421,6 +428,202 @@ export class DailyConsolidation {
   }
 
   /**
+   * M5：当天记忆增量提炼窗口（默认关闭；不自建定时器，由调用方调度）
+   *
+   * - 只处理「今天已结束的时间段」：按 intervalMinutes 对齐当日桶，当前未结束的桶不动；
+   * - 游标 incrementalCursor 存 policy（小基数持久 hash），记录已消费到的窗口结束秒；
+   *   重复调用同一时刻幂等跳过，不重复提炼同一批 raw rows；
+   * - 当日窗口行数 < minRows 且距上次成功提炼不足 interval 时跳过（不推进游标，行留待下次）；
+   * - 只加载本窗口原文（受 inputTokenLimit 分片约束），不常驻；分片断点存 policy.incrementalChunksDone；
+   * - 资源：开启后每窗口会触发一次 LLM 提炼调用（分片数按 token 上限），默认关闭。
+   * @param {Object} [options] { now, cfg, groupId }
+   * @returns {Promise<Object>} 报告
+   */
+  async runIncrementalWindow(options = {}) {
+    const nowSec = normalizeNowSec(options.now ?? Date.now())
+    const cfgOverride = options.cfg || null
+    const pick = (key, fallback) => {
+      if (cfgOverride && cfgOverride[key] !== undefined && cfgOverride[key] !== null) return cfgOverride[key]
+      const value = Config[key]
+      return value === undefined || value === null ? fallback : value
+    }
+    const enabledRaw = pick('memoryIncrementalExtractEnabled', false)
+    const enabled = enabledRaw === true || enabledRaw === 'true'
+    if (!enabled) return { skipped: true, reason: '增量提炼未开启' }
+    if (!Config.enableMemory) return { skipped: true, reason: '总开关未启用' }
+    if (this.processing) return { skipped: true, reason: '上次任务仍在执行' }
+
+    const intervalRaw = Number(pick('memoryIncrementalIntervalMinutes', 120))
+    const intervalMinutes = Number.isFinite(intervalRaw) && intervalRaw > 0 ? Math.trunc(intervalRaw) : 120
+    const minRowsRaw = Number(pick('memoryIncrementalMinRows', 200))
+    const minRows = Number.isFinite(minRowsRaw) && minRowsRaw >= 0 ? Math.trunc(minRowsRaw) : 200
+
+    const day = dayKey(nowSec)
+    const dayStart = dayToTs(day)
+    const intervalSec = Math.max(1, intervalMinutes) * 60
+    const finishedEnd = dayStart + Math.floor(Math.max(0, nowSec - dayStart) / intervalSec) * intervalSec
+    if (finishedEnd <= dayStart) return { skipped: true, reason: '没有已结束的时间段', day, groups: [] }
+
+    this.processing = true
+    try {
+      const cfg = { ...this.cfg(), ...(cfgOverride || {}) }
+      const onlyGroup = options.groupId
+        ? String(options.groupId)
+        : (cfgOverride?.groupId ? String(cfgOverride.groupId) : '')
+      const groups = onlyGroup
+        ? [{ groupId: onlyGroup }]
+        : MemoryStore.authorizedGroups(cfg.groups)
+      const report = { day, now: nowSec, finishedEnd, groups: [] }
+      for (const g of groups) {
+        const gid = String(g.groupId)
+        if (onlyGroup && !MemoryStore.isGroupAuthorized(cfg.groups, gid)) {
+          report.groups.push({ groupId: gid, skipped: true, reason: '群未授权' })
+          continue
+        }
+        let groupReport
+        try {
+          groupReport = await this.processIncrementalGroup(gid, {
+            nowSec, day, dayStart, finishedEnd, intervalSec, minRows, cfg,
+          })
+        } catch (err) {
+          // 单群读取/写入失败静默降级，不影响其他群与主对话
+          const message = String(err?.message || err).slice(0, 300)
+          logger?.warn?.(`[MemoryV2] 群 ${gid} 增量提炼窗口处理失败：${message}`)
+          groupReport = { status: 'failed', error: message, processed: 0 }
+        }
+        report.groups.push({ groupId: gid, ...groupReport })
+      }
+      report.processed = report.groups.reduce((sum, item) => sum + (item.processed || 0), 0)
+      return report
+    } finally {
+      this.processing = false
+    }
+  }
+
+  /** M5 单群增量窗口处理：只加载 [cursor, finishedEnd) 的当天原文并复用 runExtraction 断点/幂等合并 */
+  async processIncrementalGroup(groupId, ctx) {
+    const store = this.store
+    const gid = String(groupId)
+    const policy = await store.getPolicy(gid)
+    let cursor = Number(policy.incrementalCursor || 0)
+    if (!Number.isFinite(cursor) || cursor < ctx.dayStart) cursor = ctx.dayStart
+    if (cursor >= ctx.finishedEnd) {
+      return { skipped: true, reason: '无新增已结束时间段', cursor, finishedEnd: ctx.finishedEnd }
+    }
+
+    const raws = await store.getRawMessages(gid, cursor, ctx.finishedEnd - 1)
+    const rows = raws.filter(r => !r.isCommand && r.text)
+    if (rows.length === 0) {
+      await store.setPolicy(gid, { incrementalCursor: String(ctx.finishedEnd) })
+      return { skipped: true, reason: '窗口内无原文', processed: 0, cursor: ctx.finishedEnd }
+    }
+    const lastRunAt = Number(policy.incrementalLastRunAt || ctx.dayStart)
+    if (rows.length < ctx.minRows && (ctx.nowSec - lastRunAt) < ctx.intervalSec) {
+      return { skipped: true, reason: '未达行数阈值且未到间隔', pendingRows: rows.length, cursor }
+    }
+
+    const evidenceMap = {}
+    for (const r of rows) {
+      evidenceMap[r.messageId] = { groupId: gid, senderId: r.senderId, senderName: r.senderName, role: r.role, time: r.time }
+    }
+    let resumeChunks = []
+    try {
+      const parsed = JSON.parse(policy.incrementalChunksDone || '[]')
+      if (Array.isArray(parsed)) resumeChunks = parsed
+    } catch { /* 坏断点按无断点处理 */ }
+
+    try {
+      const { candidates, rejected } = await runExtraction({
+        rows: toPromptRows(rows),
+        ctx: { groupId: gid, day: ctx.day, windowLabel: `${ctx.day} 增量窗口` },
+        evidenceMap,
+        llm: ctx.cfg.llm,
+        historyLoader: this.createHistoryLoader(gid),
+        resumeChunks,
+        // 每成功一片即持久化断点，游标保持在窗口起点，失败/崩溃后只补跑未完成片
+        onChunkProgress: async (done) => {
+          await store.setPolicy(gid, { incrementalChunksDone: JSON.stringify(done), incrementalCursor: String(cursor) })
+        },
+        cfg: { inputTokenLimit: ctx.cfg.inputTokenLimit, use: ctx.cfg.use },
+      })
+      const results = await store.applyCandidates(candidates, {
+        groupId: gid,
+        day: ctx.day,
+        source: `group-incremental:${gid}:${ctx.day}:${cursor}-${ctx.finishedEnd}`,
+        evidenceMap,
+        maxMemoriesPerUser: Number(Config.maxMemoriesPerUser) || 100,
+        eventRetentionDays: ctx.cfg.eventRetentionDays,
+      })
+      const accepted = results.filter(r => r.ok).length
+      await store.setPolicy(gid, {
+        incrementalCursor: String(ctx.finishedEnd),
+        incrementalLastRunAt: String(ctx.nowSec),
+        incrementalChunksDone: '',
+        incrementalLastError: '',
+      })
+      logger?.info?.(`[MemoryV2] 群 ${gid} 增量提炼完成：窗口 ${cursor}-${ctx.finishedEnd}，原文 ${rows.length} 条，候选 ${results.length}，入库/强化 ${accepted}`)
+      return { processed: rows.length, candidates: results.length, accepted, rejected: rejected.length, cursor: ctx.finishedEnd }
+    } catch (err) {
+      const message = String(err?.message || err).slice(0, 300)
+      try {
+        await store.setPolicy(gid, { incrementalLastError: message, incrementalCursor: String(cursor) })
+      } catch { /* 状态记录失败不阻断调用方 */ }
+      logger?.warn?.(`[MemoryV2] 群 ${gid} 增量提炼失败，保留游标待重试：${message}`)
+      return { status: 'failed', error: message, processed: 0, cursor }
+    }
+  }
+
+  /**
+   * 提炼分片的历史事实加载器（日窗口与增量窗口共用）：
+   * 将本片发言者及当前群的历史事实作为不可信数据放入原提炼 POST，不按成员新增请求。
+   */
+  createHistoryLoader(groupId) {
+    const store = this.store
+    if (typeof store.listRecallCandidates !== 'function') return async () => '[]'
+    return async (chunk) => {
+      const ids = [...new Set(chunk.map(row => String(row.senderId)).filter(Boolean))]
+      const items = new Map()
+      for (const uid of ids) {
+        const existing = await store.listRecallCandidates(uid, String(groupId))
+        for (const m of existing) {
+          if (m.scope === 'group' || (m.scope === 'user' || m.scope === 'user_group') && String(m.ownerId) === uid) {
+            items.set(m.id, {
+              id: m.id,
+              scope: m.scope,
+              subjectId: m.scope === 'group' ? '' : m.ownerId,
+              factKey: m.factKey,
+              factValue: m.factValue,
+              text: m.text,
+            })
+          }
+        }
+      }
+      // 优先选取与当前发言者语义相关的旧事实，避免按长度优先丢弃较长的相关记忆。
+      const queries = new Map()
+      for (const row of chunk) {
+        const uid = String(row.senderId)
+        queries.set(uid, `${queries.get(uid) || ''} ${row.text || ''}`.slice(-6000))
+      }
+      const selected = [...items.values()].sort((a, b) => {
+        const relevance = m => {
+          const query = m.scope === 'group' ? [...queries.values()].join(' ') : (queries.get(m.subjectId) || '')
+          return relevanceScore(m, tokenize(query))
+        }
+        return relevance(b) - relevance(a) || JSON.stringify(a).length - JSON.stringify(b).length
+      })
+      const out = []
+      let size = 2
+      for (const m of selected) {
+        const serialized = JSON.stringify(m)
+        if (size + serialized.length + 1 > 8000) break
+        out.push(serialized)
+        size += serialized.length + 1
+      }
+      return `[${out.join(',')}]`
+    }
+  }
+
+  /**
    * 处理单个日窗口
    * @returns {Promise<{status: string, candidates?: number, error?: string}>}
    */
@@ -463,42 +666,7 @@ export class DailyConsolidation {
         ctx: { groupId: String(groupId), day, windowLabel: `${day} 全天` },
         evidenceMap,
         llm: cfg.llm, // 测试注入/自定义提取调用
-        // 将本片发言者及当前群的历史事实作为不可信数据放入原提炼 POST，不按成员新增请求。
-        historyLoader: async (chunk) => {
-          const ids = [...new Set(chunk.map(row => String(row.senderId)).filter(Boolean))]
-          const items = new Map()
-          for (const uid of ids) {
-            const existing = await store.listRecallCandidates(uid, String(groupId))
-            for (const m of existing) {
-              if (m.scope === 'group' || (m.scope === 'user' || m.scope === 'user_group') && String(m.ownerId) === uid) {
-                items.set(m.id, { id: m.id, scope: m.scope, subjectId: m.scope === 'group' ? '' : m.ownerId,
-                  factKey: m.factKey, factValue: m.factValue, text: m.text })
-              }
-            }
-          }
-          // 优先选取与当前发言者语义相关的旧事实，避免按长度优先丢弃较长的相关记忆。
-          const queries = new Map()
-          for (const row of chunk) {
-            const uid = String(row.senderId)
-            queries.set(uid, `${queries.get(uid) || ''} ${row.text || ''}`.slice(-6000))
-          }
-          const selected = [...items.values()].sort((a, b) => {
-            const relevance = m => {
-              const query = m.scope === 'group' ? [...queries.values()].join(' ') : (queries.get(m.subjectId) || '')
-              return relevanceScore(m, tokenize(query))
-            }
-            return relevance(b) - relevance(a) || JSON.stringify(a).length - JSON.stringify(b).length
-          })
-          const out = []
-          let size = 2
-          for (const m of selected) {
-            const serialized = JSON.stringify(m)
-            if (size + serialized.length + 1 > 8000) break
-            out.push(serialized)
-            size += serialized.length + 1
-          }
-          return `[${out.join(',')}]`
-        },
+        historyLoader: this.createHistoryLoader(groupId),
         resumeChunks,
         // 每成功一片即持久化断点：窗口级重试/崩溃恢复后只补跑未完成片
         onChunkProgress: async (done) => {
