@@ -1,3 +1,14 @@
+# chatgpt-plugin（Binbin-miao 二次修改版）
+
+> **Fork 与修改声明（遵循 GPL-3.0）**
+>
+> - 本仓库基于开源项目 [chatgpt-plugin](https://github.com/ikechan8370/chatgpt-plugin) 修改（原 fork 自 `misaka20002/chatgpt-plugin`，该原仓库目前已无法访问），原作版权归原作者 `ikechan8370`、`misaka20002` 等所有。
+> - **修改说明与日期**：2026-10-28 至 2026-12 持续二次开发，主要包括：指令地图与指令代执行、会话键与上下文连贯性修复、上下文注入钩子与提示词缓存优化、锅巴面板交互与 Bot 白名单改进、群成员记忆与蒸馏功能等（具体见本仓库提交记录）。
+> - **开源协议**：本修改版与原项目一致，按 **GNU General Public License v3.0** 开源（完整协议文本见根目录 `LICENSE`），源码公开。
+> - **本仓库地址**：https://github.com/Binbin-miao/chatgpt-plugin （默认分支 `v2`）。下方 README 中原指向失效仓库 `misaka20002/chatgpt-plugin` 的安装地址已替换为本仓库地址；文中徽章、QQ 群号与历史功能更新记录保留自上游原版说明。
+
+---
+
 <img decoding="async" align=right src="https://github.com/misaka20002/chatgpt-plugin/assets/40714502/498efc25-c2d0-4bba-9872-274feff31f08" width="40%">
 
 # 简介
@@ -67,9 +78,9 @@
 ### 方法一 常规安装
 
 ```bash
-git clone --depth=1 https://github.com/misaka20002/chatgpt-plugin.git ./plugins/chatgpt-plugin/
+git clone --depth=1 https://github.com/Binbin-miao/chatgpt-plugin.git ./plugins/chatgpt-plugin/
 # 或使用 Git 代理：
-# git clone --depth=1 https://ghfast.top/https://github.com/misaka20002/chatgpt-plugin.git ./plugins/chatgpt-plugin/
+# git clone --depth=1 https://ghfast.top/https://github.com/Binbin-miao/chatgpt-plugin.git ./plugins/chatgpt-plugin/
 cd plugins/chatgpt-plugin
 pnpm i
 ```
@@ -78,9 +89,9 @@ pnpm i
 
 ```bash
 cd plugins/chatgpt-plugin
-git remote set-url origin https://github.com/misaka20002/chatgpt-plugin.git
+git remote set-url origin https://github.com/Binbin-miao/chatgpt-plugin.git
 # 或使用 Git 代理：
-# git remote set-url origin https://ghfast.top/https://github.com/misaka20002/chatgpt-plugin.git
+# git remote set-url origin https://ghfast.top/https://github.com/Binbin-miao/chatgpt-plugin.git
 git fetch --all
 git reset --hard origin/v2
 pnpm i
@@ -177,7 +188,7 @@ Node.js >= 18 / Node.js >= 14(with node-fetch)
 
 ```shell
 # github源
-git clone --depth=1 https://github.com/misaka20002/chatgpt-plugin.git ./plugins/chatgpt-plugin/
+git clone --depth=1 https://github.com/Binbin-miao/chatgpt-plugin.git ./plugins/chatgpt-plugin/
 
 # 以上二选一后执行下面步骤进入目录安装依赖
 cd plugins/chatgpt-plugin

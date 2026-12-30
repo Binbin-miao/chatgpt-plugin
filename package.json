@@ -4,6 +4,7 @@
   "type": "module",
   "packageManager": "pnpm@10.15.0",
   "author": "ikechan8370,misaka20002,eggcheb",
+  "license": "GPL-3.0",
   "dependencies": {
     "@fastify/cookie": "^8.3.0",
     "@fastify/cors": "^8.2.0",

@@ -25,9 +25,10 @@
  * 7. `model/core.js` 里不得出现 `tools.push(new XxxTool(...))`：工具注册统一走 `optionalTools`
  *    的 `{ condition, ToolClass }`。AGENTS.md「工具注册由配置开关控制」原本只写在文档里，于是
  *    「常驻注册」照样能写进代码、三道静态门禁全绿，只有人工评审才抓得到（本轮实证）。
- * 8. 代码注释与 `.scratch`、`docs` 的 markdown、根指南文件里的仓库内路径引用（`docs/`、
- *    `.scratch/` 开头）必须真实存在——文档改名/删除后残留的旧路径会误导按指针找材料的窗口；
- *    `docs/adr/<编号>` 编号简称按数字前缀匹配对应文件（如 `docs/adr/0016`）。「路径存在但
+ * 8. 代码注释与 `docs` 的 markdown、根指南文件里的仓库内路径引用（`docs/` 开头）必须
+ *    真实存在——文档改名/删除后残留的旧路径会误导按指针找材料的窗口（`.scratch/` 已加入
+ *    .gitignore 作为本地草稿目录，不查存在性）；`docs/adr/<编号>` 编号简称按数字前缀匹配
+ *    对应文件（如 `docs/adr/0016`）。「路径存在但
  *    内容是否支撑断言」是章节级判断，机械查不了，留在评审（AGENTS.md「逐个打开核对」规则）。
  * 9. 会话键的字符串字面量只允许出现在 `utils/conversationKey.js`：键格式一改，别处的手工拼接
  *    会**静默失效**（拼出另一个键，不抛异常、不告警，只是从此读写不同位置）。测试目录豁免——
@@ -48,11 +49,10 @@ const NO_CONSOLE_LOG_DIRS = ['client/', 'model/']
 const JSDOC_SAME_LINE_RE = /\*\/[ \t]+(?:const|let|var|function|async[ \t]+function|export|class)\b/
 const CAMEL_LOG_PREFIX_RE = /\blogger\.(?:info|warn|error|mark|debug|blue|cyan|red)\(\s*['"`]\[([a-z][A-Za-z0-9]*)\]/
 const CONSOLE_LOG_RE = /\bconsole\.log\(/
-// 规则 7：根锚定的仓库内路径引用（`docs/…`、`.scratch/…`）。相对路径（`../adr/…`）不查，
-// 锚定基会随文件位置漂移；只查「从仓库根写」的形态，也是本仓注释与 spec 的主流写法。
-// 注意 `\.` 后面的 scratch 不能再带反斜杠——`\s` 是空白类，会把整个分支打死（踩过）。
-const PATH_REF_RE = /(?<![/\w])((?:docs|\.scratch)\/[\w\u4e00-\u9fff./-]+)/g
-const PATH_REF_MD_DIRS = ['docs', '.scratch']
+// 规则 7：根锚定的仓库内路径引用（`docs/…`）。相对路径不查，锚定基会随文件位置漂移；
+// 只查「从仓库根写」的形态。`.scratch/` 为 gitignored 本地草稿目录，不检查存在性。
+const PATH_REF_RE = /(?<![/\w])(docs\/[\w\u4e00-\u9fff./-]+)/g
+const PATH_REF_MD_DIRS = ['docs']
 const PATH_REF_ROOT_MDS = ['AGENTS.md', 'README.md', 'CLAUDE.md', 'GLOSSARY.md']
 
 /** 规则 9：会话键字面量的唯一归属（迁移脚本要认旧键时把它加进这个集合） */
@@ -160,7 +160,7 @@ for (const file of SCAN_FILES) {
   }
 }
 
-// 规则 7 的 markdown 扫描面：docs/ 与 .scratch/ 下全部 .md 逐行查，根指南文件同查
+// 规则 7 的 markdown 扫描面：docs/ 下全部 .md 逐行查，根指南文件同查
 function walkMarkdown(dir) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.isDirectory()) {

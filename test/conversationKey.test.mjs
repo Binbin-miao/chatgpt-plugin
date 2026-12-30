@@ -22,7 +22,7 @@ const {
 } = await import('../utils/conversationKey.js')
 
 const privateEvent = { isGroup: false, sender: { user_id: '123' }, self_id: '999' }
-const groupEvent = { isGroup: true, group_id: '892283141', sender: { user_id: '123' }, self_id: '999' }
+const groupEvent = { isGroup: true, group_id: '123456789', sender: { user_id: '123' }, self_id: '999' }
 
 test('键格式是 prefix + scope', () => {
   assert.equal(CONVERSATION_KEY_PREFIX, 'CHATGPT:CONVERSATION_V3')
@@ -47,7 +47,7 @@ test('同一 scope 下改 model / 地址 / key，会话键逐字不变', async (
 })
 
 test('groupMerge 开关按预期切换 scope，取值与现状一致（不加 u:/g: 前缀）', () => {
-  assert.equal(conversationKeyFor(groupEvent, true), 'CHATGPT:CONVERSATION_V3:892283141')
+  assert.equal(conversationKeyFor(groupEvent, true), 'CHATGPT:CONVERSATION_V3:123456789')
   assert.equal(conversationKeyFor(groupEvent, false), 'CHATGPT:CONVERSATION_V3:123')
 })
 
@@ -74,7 +74,7 @@ test('groupMerge 开启但缺 group_id：回落发言者，并 warn 留痕', () 
 
 test('@某人 类指令按目标账号算 scope；群共用时目标账号不作数', () => {
   assert.equal(conversationKeyFor(groupEvent, false, '999'), 'CHATGPT:CONVERSATION_V3:999')
-  assert.equal(conversationKeyFor(groupEvent, true, '999'), 'CHATGPT:CONVERSATION_V3:892283141')
+  assert.equal(conversationKeyFor(groupEvent, true, '999'), 'CHATGPT:CONVERSATION_V3:123456789')
 })
 
 test('conversationScopeOfKey 能取回 scope，非本前缀返回空串', () => {
@@ -177,7 +177,7 @@ test('同一 scope 换分流规则 / 换默认通道，会话键逐字不变', a
     modelProviders: structuredClone(config.modelProviders)
   }
   try {
-    const e = { isGroup: true, group_id: '1055241628', sender: { user_id: '123' } }
+    const e = { isGroup: true, group_id: '987654321', sender: { user_id: '123' } }
     // 先铺一条能解析出来的通道：本工作树没有 config.json，否则 resolveProvider 直接抛错
     Object.assign(config, {
       defaultProviderId: 'chan-a',
@@ -193,7 +193,7 @@ test('同一 scope 换分流规则 / 换默认通道，会话键逐字不变', a
     Object.assign(config, {
       defaultProviderId: 'alt-channel',
       enableSessionProviderRule: true,
-      sessionProviderRules: [{ id: 'r_1', providerId: 'alt-channel', model: '', groups: ['1055241628'], privateUsers: [] }],
+      sessionProviderRules: [{ id: 'r_1', providerId: 'alt-channel', model: '', groups: ['987654321'], privateUsers: [] }],
       modelProviders: { ...config.modelProviders, api: [...config.modelProviders.api, { id: 'alt-channel', name: '另一条', apiKey: 'k', openAiBaseUrl: 'https://c.example/v1', model: 'm' }] }
     })
     const providerAfter = sessionProfile(e, Config.getConfig(), resolveProvider).id

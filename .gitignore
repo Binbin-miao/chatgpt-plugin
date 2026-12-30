@@ -22,3 +22,7 @@ data/
 
 # 本地补丁归档目录（不入库）
 .patches/
+
+# AI 本地草稿与未采纳方案（仅本地保留，不提交到公开仓库）
+.scratch/
+.out-of-scope/
